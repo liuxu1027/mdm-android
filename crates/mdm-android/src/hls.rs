@@ -307,6 +307,9 @@ pub async fn download_hls(
     // 1. 拉播放列表；主播放列表最多再跟一层，选最高码率。
     let mut playlist = fetch_and_parse(client, &base).await?;
     let mut media_url = base.clone();
+    // 当前这层播放列表的地址：分片、密钥都按它拼。主列表套主列表时，
+    // 第二层主列表里的清晰度地址也要按第一层选中的地址拼，不能一直用最初的 base。
+    let mut current_base = base.clone();
     let mut bandwidth: Option<u64> = None;
     for _ in 0..2 {
         match playlist {
@@ -318,9 +321,10 @@ pub async fn download_hls(
                     .max_by_key(|v| v.bandwidth)
                     .ok_or_else(|| "主播放列表没有可用的清晰度".to_string())?;
                 bandwidth = Some(variant.bandwidth);
-                let variant_url = resolve(&base, &variant.uri)?;
+                let variant_url = resolve(&current_base, &variant.uri)?;
                 log::info!("[HLS] 选清晰度: 码率 {} bps, {}", variant.bandwidth, variant_url);
                 media_url = variant_url.clone();
+                current_base = variant_url.clone();
                 playlist = fetch_and_parse(client, &variant_url).await?;
             }
             Playlist::MediaPlaylist(_) => break,
@@ -352,21 +356,21 @@ pub async fn download_hls(
                 let urls2: HashSet<String> = second
                     .segments
                     .iter()
-                    .filter_map(|s| resolve(&base, &s.uri).ok().map(|u| u.to_string()))
+                    .filter_map(|s| resolve(&media_url, &s.uri).ok().map(|u| u.to_string()))
                     .collect();
                 let before = media.segments.len();
                 let removed = media
                     .segments
                     .iter()
                     .filter(|s| {
-                        resolve(&base, &s.uri)
+                        resolve(&media_url, &s.uri)
                             .map(|u| !urls2.contains(&u.to_string()))
                             .unwrap_or(false)
                     })
                     .count();
                 if removed > 0 && removed * 10 <= before {
                     media.segments.retain(|s| {
-                        resolve(&base, &s.uri)
+                        resolve(&media_url, &s.uri)
                             .map(|u| urls2.contains(&u.to_string()))
                             .unwrap_or(true)
                     });
@@ -420,7 +424,7 @@ pub async fn download_hls(
     let mut current_key: Option<(Vec<u8>, Option<[u8; 16]>)> = None;
     let mut plans: Vec<SegPlan> = Vec::with_capacity(media.segments.len());
     for (i, seg) in media.segments.iter().enumerate() {
-        let url = resolve(&base, &seg.uri)?;
+        let url = resolve(&media_url, &seg.uri)?;
         let range = seg.byte_range.as_ref().map(|br| {
             let start = br
                 .offset
@@ -436,7 +440,7 @@ pub async fn download_hls(
                         .uri
                         .clone()
                         .ok_or_else(|| "AES-128 未给出密钥地址".to_string())?;
-                    let key_url = resolve(&base, &key_uri)?.to_string();
+                    let key_url = resolve(&media_url, &key_uri)?.to_string();
                     let key_bytes = match key_cache.get(&key_url) {
                         Some(b) => b.clone(),
                         None => {
