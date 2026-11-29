@@ -664,14 +664,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             ContextCompat.startForegroundService(ctx, intent)
         } else {
-            runCatching { EngineRegistry.engine?.removeTask(id, deleteFiles) }
-            // .torrent 任务删掉后，把前面拷到应用私有目录的那份种子文件也清掉
-            // （mdm 自己拷的副本，不是用户的文件；只清 torrent-files 目录下的）。
-            if (task?.kind == DownloadKind.TORRENT_FILE) {
-                val path = task.sourceUrl
-                val dir = File(getApplication<Application>().filesDir, TORRENT_FILES_DIR)
-                if (path.startsWith(dir.absolutePath + File.separator)) {
-                    runCatching { File(path).delete() }
+            // ANR 修复：removeTask 是同步调 Rust 引擎（block_on 等 session 删完），
+            // 在主线程上跑会卡死界面；挪到 IO 线程，删完引擎推 tasks 流刷新列表。
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { EngineRegistry.engine?.removeTask(id, deleteFiles) }
+                // .torrent 任务删掉后，把前面拷到应用私有目录的那份种子文件也清掉
+                // （mdm 自己拷的副本，不是用户的文件；只清 torrent-files 目录下的）。
+                if (task?.kind == DownloadKind.TORRENT_FILE) {
+                    val path = task.sourceUrl
+                    val dir = File(getApplication<Application>().filesDir, TORRENT_FILES_DIR)
+                    if (path.startsWith(dir.absolutePath + File.separator)) {
+                        runCatching { File(path).delete() }
+                    }
                 }
             }
         }
