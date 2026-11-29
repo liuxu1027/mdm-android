@@ -1491,7 +1491,7 @@ impl DownloadEngine {
             // 复用上游的 TLS 配置：Android 上走纯 Rust WebPKI 校验
             //（rustls-platform-verifier 在这里永远初始化失败，见 #29）。
             let client = match mdm_engine::tls::configure(reqwest::Client::builder())
-                .user_agent("MisterDownloadManager/1.0")
+                .user_agent(mdm_engine::agent::automatic())
                 .build()
             {
                 Ok(c) => c,
