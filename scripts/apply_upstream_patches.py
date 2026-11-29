@@ -71,7 +71,10 @@ pub(crate) fn webpki_config(extra: &[Vec<u8>]) -> rustls::ClientConfig {
 }
 
 """
-    anchor = "/// [`mozilla_roots`] as reqwest takes them, made once."
+    # No trailing period: upstream changed the comment to "...made once (not on
+    # Android: [`configure`])." in Nov 2026 (broke build #125: anchor missed,
+    # webpki_config() never inserted, but its call was). Period-less matches both.
+    anchor = "/// [`mozilla_roots`] as reqwest takes them, made once"
     if "fn webpki_config(" in text:
         print(f"Already patched (webpki_config): {TLS_RS}")
     elif anchor in text:
@@ -102,6 +105,16 @@ pub(crate) fn webpki_config(extra: &[Vec<u8>]) -> rustls::ClientConfig {
         patched = True
     else:
         print(f"Warning: Could not find configure_with pattern in {TLS_RS}")
+
+    # Steps 1 and 2 are coupled: the Android early-return calls webpki_config(),
+    # so if the call is in but the definition is not, fail loudly instead of
+    # shipping a half-patched tls.rs (that broke build #125 with E0425).
+    if ("return builder.tls_backend_preconfigured(webpki_config(&[]));" in text
+            and "fn webpki_config(" not in text):
+        raise SystemExit(
+            f"ERROR: {TLS_RS} calls webpki_config() but has no definition "
+            "(patch anchor moved upstream?)"
+        )
 
     # 3. system_has_roots: always true on Android (Mozilla roots are bundled in).
     old_shr = """pub fn system_has_roots() -> bool {
