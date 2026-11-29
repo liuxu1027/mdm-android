@@ -62,10 +62,9 @@ async fn fetch_bytes(
             Ok(b) => return Ok(b),
             Err(e) => {
                 last_err = e;
-                // 链接过期了重试也没用（新地址才行），不等退避直接返回。
-                if is_link_expired_error(&last_err) {
-                    return Err(last_err);
-                }
+                // 过期错误也不再立刻返回：分片 403 常是 CDN 对并行突发请求的临时限流，
+                // 重试几下就能过去（0/372 分片、2 秒就报过期的回归就是这么来的）；
+                // 真过期的链接 5 次都失败，最后还是报过期。
                 if attempt < 5 {
                     let wait = 1u64 << (attempt - 1); // 1、2、4、8 秒
                     log::warn!("[HLS] 请求失败，第 {attempt}/5 次重试 {url}: {last_err}（{wait} 秒后）");
@@ -92,7 +91,7 @@ async fn fetch_bytes_once(
         .map_err(|e| format!("请求失败 {url}: {e}"))?;
     let status = resp.status();
     // 先判过期：401/403/404/410 就是地址过期了（上游 wants_new_address 的分类），
-    // 直接报过期，不再贴 HTTP 状态，也不在外层重试。
+    // 直接报过期，不再贴 HTTP 状态；外层 fetch_bytes 会照常重试 5 次。
     if is_expired_status(status.as_u16()) {
         return Err(ERR_LINK_EXPIRED.to_string());
     }
