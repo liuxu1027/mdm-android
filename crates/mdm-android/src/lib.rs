@@ -1303,6 +1303,10 @@ impl DownloadEngine {
                     let session = get_torrent_session(&slot, &download_dir, &tasks, &hashes)
                         .await
                         .map_err(|e| MdmError::Engine { reason: e })?;
+                    // 先停掉 torrent 再移除：正在下载时直接 remove 会被卡住
+                    // （11-28 ANR 就是卡在这里，界面上点删除没反应），停稳了再删。
+                    // pause 失败不拦删除，继续走 remove。
+                    let _ = session.pause(&hash).await;
                     session.remove(&hash, delete_files).await.map_err(|e| {
                         MdmError::Engine {
                             reason: format!("从 BT 会话移除失败: {e}"),
