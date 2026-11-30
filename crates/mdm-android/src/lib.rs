@@ -1014,9 +1014,10 @@ impl DownloadEngine {
                 }
             }
             _ => {
-                // 磁力/种子任务：必须把 torrent 从 BT 会话里同步移除，否则删的只是
-                // 列表和库行，librqbit 下次启动会从 .torrent-state/SESSION/session.json
-                // 里把它恢复回来，后台继续下载（主界面还看不到）。
+                // 磁力/种子任务：先把任务从列表里拿掉并通知 UI，点删除就立刻消失；
+                // 再去清会话。会话移除可能卡在正在取元数据的 torrent 上（0 B 的任务
+                // 就是这样），带超时，超时/失败也不把任务放回列表——下次会话启动
+                // 时的对账会把会话里剩下的孤儿清掉。
                 // hash 优先从内存 map 取；重启后 map 是空的，就从 magnet 链接的
                 // btih: 或种子文件里解析。
                 let hash_opt = self
@@ -1026,11 +1027,18 @@ impl DownloadEngine {
                     .unwrap_or(None)
                     .or_else(|| magnet_info_hash(&task.source_url))
                     .or_else(|| torrent_file_info_hash(&task.source_url));
+                if let Ok(mut map) = self.tasks.lock() {
+                    map.remove(&id);
+                }
+                notify_all(&self.tasks, &self.listener);
                 match hash_opt {
                     Some(hash) => {
-                        // 同步等 session.remove 完成再返回，失败就报错——不要
-                        // fire-and-forget，否则删和没删在界面上看起来一模一样。
-                        self.remove_torrent_from_session(&hash, delete_files)?;
+                        // 会话移除带超时，超时/失败只记日志，不报错、不把任务放回列表。
+                        if let Err(e) = self.remove_torrent_from_session(&hash, delete_files) {
+                            log::warn!(
+                                "[BT] 删除任务 {id}：会话移除未完成 ({e})，下次启动对账时清理"
+                            );
+                        }
                         // session.delete 应该已经清掉了持久化文件；再显式删一次兜底。
                         // 注意：只在删任务时清这两个文件；还在列表里的任务照样存着，
                         // 磁力断点续传就靠它俩。
@@ -1293,25 +1301,36 @@ impl DownloadEngine {
                 Ok(())
             }
             _ => {
-                // 会话在跑（或正在启动）：同步等 session.remove 完成再返回。
+                // 会话在跑（或正在启动）：同步等 session.remove 完成再返回，
+                // 但最多等 15 秒——卡在取元数据的 torrent 上会一直等不到，
+                // 超时就放手（任务已经从列表拿掉了，下次启动对账会清孤儿）。
                 let slot = Arc::clone(&self.torrents);
                 let download_dir = self.download_dir.clone();
                 let tasks = Arc::clone(&self.tasks);
                 let hashes = Arc::clone(&self.torrent_hashes);
                 let hash = hash.to_string();
                 self.runtime.block_on(async move {
-                    let session = get_torrent_session(&slot, &download_dir, &tasks, &hashes)
-                        .await
-                        .map_err(|e| MdmError::Engine { reason: e })?;
-                    // 先停掉 torrent 再移除：正在下载时直接 remove 会被卡住
-                    // （11-28 ANR 就是卡在这里，界面上点删除没反应），停稳了再删。
-                    // pause 失败不拦删除，继续走 remove。
-                    let _ = session.pause(&hash).await;
-                    session.remove(&hash, delete_files).await.map_err(|e| {
-                        MdmError::Engine {
-                            reason: format!("从 BT 会话移除失败: {e}"),
+                    let fut = async {
+                        let session = get_torrent_session(&slot, &download_dir, &tasks, &hashes)
+                            .await
+                            .map_err(|e| MdmError::Engine { reason: e })?;
+                        // 先停掉 torrent 再移除：正在下载时直接 remove 会被卡住
+                        // （11-28 ANR 就是卡在这里，界面上点删除没反应），停稳了再删。
+                        // pause 失败不拦删除，继续走 remove。
+                        let _ = session.pause(&hash).await;
+                        session.remove(&hash, delete_files).await.map_err(|e| {
+                            MdmError::Engine {
+                                reason: format!("从 BT 会话移除失败: {e}"),
+                            }
+                        })
+                    };
+                    match tokio::time::timeout(std::time::Duration::from_secs(15), fut).await {
+                        Ok(r) => r,
+                        Err(_) => {
+                            log::warn!("[BT] 会话移除超时（15 秒），放手不管，下次启动对账清理");
+                            Ok(())
                         }
-                    })
+                    }
                 })
             }
         }

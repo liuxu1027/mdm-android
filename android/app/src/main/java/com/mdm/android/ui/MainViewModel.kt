@@ -79,32 +79,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var magnetPickerJob: kotlinx.coroutines.Job? = null
 
     /**
-     * 磁力文件选择：先调一次 metadata（120 秒超时）拿文件列表。
-     * 单文件直接跳过选择全下；120 秒内拿不到元数据也回退到全下，不卡住。
+     * 磁力直接加入列表：不再先取文件列表（DHT 找元数据经常要等很久，
+     * 界面上一直转“正在获取文件列表”），直接全下。
+     * 文件选择只在 .torrent 文件（本地解析，很快）时保留。
      */
     fun startMagnetPicker(magnet: String) {
         magnetPickerJob?.cancel()
-        magnetPickerState = MagnetPickerUiState.Loading
-        magnetPickerJob = viewModelScope.launch {
-            try {
-                val metadata = withContext(Dispatchers.IO) {
-                    val engine = EngineRegistry.engine ?: error("下载引擎尚未启动")
-                    engine.fetchMagnetMetadata(magnet.trim())
-                }
-                if (metadata.files.size <= 1) {
-                    magnetPickerState = null
-                    addMagnetDownload(magnet, null)
-                } else {
-                    magnetPickerState = MagnetPickerUiState.Ready(magnet.trim(), metadata)
-                }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                magnetPickerState = null
-                addMagnetDownload(magnet, null)
-                batchMessage = "拿不到文件列表，直接下载全部文件"
-            }
-        }
+        magnetPickerJob = null
+        magnetPickerState = null
+        addMagnetDownload(magnet, null)
     }
 
     fun dismissMagnetPicker() {

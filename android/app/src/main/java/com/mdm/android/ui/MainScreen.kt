@@ -1082,7 +1082,24 @@ private fun stateLabel(state: DownloadState): String = when (state) {
 private fun openDownloadedFile(context: Context, task: DownloadTask) {
     val taskPath = File(task.savePath)
     val file = if (task.savePath.startsWith("content://")) null
-    else if (taskPath.isDirectory) findPlayableFile(taskPath) else taskPath
+    else if (taskPath.isDirectory) {
+        // 磁力/.torrent 任务的 savePath 不一定是真正的文件夹：
+        // .torrent 文件任务的 savePath 就是下载目录本身，磁力任务的 savePath
+        // 是按链接里的 dn= 拼的，和种子元数据里的实际文件夹名可能不一致。
+        // 先按标题在目录里找同名/同前缀的子文件夹，找不到再在整个目录里找。
+        val byTitle = taskPath.listFiles()?.firstOrNull {
+            it.isDirectory && (it.name == task.title || it.name.startsWith(task.title) || task.title.startsWith(it.name))
+        }
+        if (byTitle != null) findPlayableFile(byTitle) else findPlayableFile(taskPath)
+    } else if (taskPath.isFile) taskPath
+    else {
+        // savePath 不存在：磁力任务的文件夹名和 dn= 不一致时，
+        // 按标题在父目录（下载目录）里找同名/同前缀的文件夹。
+        val folder = taskPath.parentFile?.listFiles()?.firstOrNull {
+            it.isDirectory && (it.name == task.title || it.name.startsWith(task.title) || task.title.startsWith(it.name))
+        }
+        if (folder != null) findPlayableFile(folder) else null
+    }
     if (file?.exists() != true && !task.savePath.startsWith("content://")) {
         Toast.makeText(context, "暂未找到可打开的下载文件", Toast.LENGTH_SHORT).show()
         return
