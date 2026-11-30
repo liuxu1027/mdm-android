@@ -198,6 +198,36 @@ fun MainScreen(viewModel: MainViewModel) {
         (context as? Activity)?.finish()
     }
 
+    // 自动关闭（下完就关，等 5 秒）：本会话里出现过下载中的任务，之后最后一个下载完成、
+    // 且没有下载中/排队/暂停/失败的任务时，等 5 秒确认没新任务，再退出。
+    // 启动时列表里只有已完成任务不会触发；暂停/失败的任务算“还有任务”，不触发。
+    var autoCloseArmed by remember { mutableStateOf(false) }
+    var autoCloseSeenCompleted by remember { mutableIntStateOf(0) }
+    LaunchedEffect(tasks) {
+        if (tasks.any { it.state == DownloadState.DOWNLOADING }) {
+            autoCloseArmed = true
+        }
+        val completed = tasks.count { it.state == DownloadState.COMPLETED }
+        val hasPending = tasks.any {
+            it.state == DownloadState.DOWNLOADING ||
+                it.state == DownloadState.QUEUED ||
+                it.state == DownloadState.PAUSED ||
+                it.state == DownloadState.FAILED
+        }
+        if (autoCloseArmed && completed > autoCloseSeenCompleted && !hasPending) {
+            delay(5000)
+            val current = viewModel.tasks.value
+            val stillClear = current.none {
+                it.state == DownloadState.DOWNLOADING ||
+                    it.state == DownloadState.QUEUED ||
+                    it.state == DownloadState.PAUSED ||
+                    it.state == DownloadState.FAILED
+            }
+            if (stillClear) doExit()
+        }
+        autoCloseSeenCompleted = completed
+    }
+
     val filteredTasks = remember(tasks, selectedTab) {
         when (selectedTab) {
             1 -> tasks.filter {
@@ -956,6 +986,7 @@ private fun DownloadTaskCard(
                                 }
                             }
                             DownloadKind.HTTP -> Unit
+                            DownloadKind.TORRENT_MAGNET -> Unit
                             else -> if (taskCount > 1) add("$position/$taskCount")
                         }
                         if (task.speedBytesPerSec > 0uL) add(formatSpeed(task.speedBytesPerSec.toLong()))
