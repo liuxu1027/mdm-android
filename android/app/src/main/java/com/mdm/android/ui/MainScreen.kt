@@ -1144,8 +1144,11 @@ private fun openTaskFolder(context: Context, task: DownloadTask) {
             } else {
                 DocumentsContract.buildDocumentUri(documentUri.authority ?: error("无法识别文件提供方"), parentId)
             }
-            context.startActivity(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
-                putExtra(DocumentsContract.EXTRA_INITIAL_URI, folderUri)
+            // 用查看意图打开文件夹：ACTION_OPEN_DOCUMENT_TREE 是选文件夹的界面，
+            // 点“打开文件夹”会进到选择存储位置，不是要的效果。
+            context.startActivity(Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(folderUri, DocumentsContract.Document.MIME_TYPE_DIR)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             })
         }.onFailure {
             Toast.makeText(context, "无法打开此系统目录，请在文件管理器中查看", Toast.LENGTH_LONG).show()
@@ -1168,8 +1171,11 @@ private fun openTaskFolder(context: Context, task: DownloadTask) {
                 "com.android.externalstorage.documents",
                 "primary:$documentId"
             )
-            context.startActivity(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
-                putExtra(DocumentsContract.EXTRA_INITIAL_URI, folderUri)
+            // 用查看意图打开文件夹：ACTION_OPEN_DOCUMENT_TREE 是选文件夹的界面，
+            // 点“打开文件夹”会进到选择存储位置，不是要的效果。
+            context.startActivity(Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(folderUri, DocumentsContract.Document.MIME_TYPE_DIR)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             })
         }.onFailure {
             Toast.makeText(context, "无法打开下载文件夹：${it.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
