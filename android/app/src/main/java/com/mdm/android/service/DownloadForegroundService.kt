@@ -9,6 +9,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Environment
 import android.os.IBinder
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.mdm.android.MainActivity
 import com.mdm.android.MdmApplication
@@ -33,6 +34,9 @@ class DownloadForegroundService : Service(), ProgressListener {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val updatingYoutubeDL = AtomicBoolean(false)
     private var lastTaskCreatedAtMs = 0L
+    // 进度通知节流的上次发送时间（elapsedRealtime，不受系统时钟调整影响）。
+    @Volatile
+    private var lastNotificationMs = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -239,16 +243,25 @@ class DownloadForegroundService : Service(), ProgressListener {
         youtubeManager?.setMaxActiveDownloads((maximum - nativeActive).coerceAtLeast(0))
     }
 
+    // 进度通知节流：引擎每来一次进度回调就调一次 notify，21 分钟刷了 1579 次，
+    // 峰值 22 次/秒，系统 Shedding 16 次还拖慢进度显示。最多 1 秒发一次，
+    // 每次发都带最新进度；任务清零或到 100% 立刻发，结束状态不延迟。
     private fun refreshNotification() {
         val active = EngineRegistry.tasks.value.filter { it.state == DownloadState.DOWNLOADING }
         if (active.isEmpty()) {
+            lastNotificationMs = SystemClock.elapsedRealtime()
             updateNotification("暂无活动下载任务", 0, false)
             return
         }
         val total = active.sumOf { it.totalBytes.toLong() }
         val done = active.sumOf { it.downloadedBytes.toLong() }
         val progress = if (total > 0) ((done * 100) / total).toInt().coerceIn(0, 100) else 0
-        updateNotification("正在下载 ${active.size} 个任务", progress, total == 0L)
+        val now = SystemClock.elapsedRealtime()
+        if (progress >= 100 || now - lastNotificationMs >= 1000L) {
+            lastNotificationMs = now
+            updateNotification("正在下载 ${active.size} 个任务", progress, total == 0L)
+        }
+        // 没满 1 秒：跳过这一次，下一次回调会带最新进度再发
     }
 
     private fun checkYoutubeDLUpdates() {
