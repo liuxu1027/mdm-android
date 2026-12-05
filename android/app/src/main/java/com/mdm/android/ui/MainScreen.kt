@@ -1044,8 +1044,7 @@ private fun DownloadsTab(
                 listOf(
                     "all" to "全部类型",
                     "video" to "视频",
-                    "installer" to "安装包",
-                    "apk" to "APK",
+                    "installer" to "安装包/apk",
                     "archive" to "压缩包",
                     "audio" to "音频",
                     "doc" to "文档",
@@ -1800,7 +1799,7 @@ private fun TypeDonutChart(tasks: List<DownloadTask>) {
         Color(0xFF2DD4BF)
     )
     val labels = mapOf(
-        "video" to "视频", "installer" to "安装包", "apk" to "APK", "archive" to "压缩包",
+        "video" to "视频", "installer" to "安装包/apk", "archive" to "压缩包",
         "audio" to "音频", "doc" to "文档", "torrent" to "种子", "other" to "其他"
     )
     Row(
@@ -3068,7 +3067,7 @@ private fun SettingsDialog(
 
 /**
  * 任务类型分类（下载页类型筛选与统计环形图共用）：
- * 视频（HLS/YouTube/视频扩展名）、安装包（exe/msi/dmg/pkg 等）、APK、
+ * 视频（HLS/YouTube/视频扩展名）、安装包/apk（exe/msi/dmg/pkg/apk 等）、
  * 压缩包、音频、文档、种子（磁力/.torrent）、其他。
  */
 private fun taskTypeCategory(task: DownloadTask): String {
@@ -3081,8 +3080,7 @@ private fun taskTypeCategory(task: DownloadTask): String {
         task.kind == DownloadKind.TORRENT_MAGNET || extension == "torrent" -> "torrent"
         task.kind == DownloadKind.HLS || task.kind == DownloadKind.YOUTUBE ||
             extension in VIDEO_EXTENSIONS -> "video"
-        extension in setOf("apk", "aab", "apks", "xapk") -> "apk"
-        extension in setOf("exe", "msi", "dmg", "pkg", "deb", "rpm") -> "installer"
+        extension in setOf("apk", "aab", "apks", "xapk", "exe", "msi", "dmg", "pkg", "deb", "rpm") -> "installer"
         extension in ARCHIVE_EXTENSIONS -> "archive"
         extension in AUDIO_EXTENSIONS -> "audio"
         extension in setOf(
