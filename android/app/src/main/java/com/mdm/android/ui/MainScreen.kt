@@ -2007,8 +2007,6 @@ private fun readDailySnapshot(context: Context, days: Int): DailyStatsSnapshot {
     return DailyStatsSnapshot(list, counted)
 }
 
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
 /**
  * 任务进度条：渐变主题下用 4 色渐变填充（不确定进度时渐变段左右滑动），
  * 其他主题沿用原来的 LinearProgressIndicator。
@@ -2072,6 +2070,8 @@ private fun TaskProgressBar(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
 private fun DownloadTaskCard(
     task: DownloadTask,
     position: Int,
