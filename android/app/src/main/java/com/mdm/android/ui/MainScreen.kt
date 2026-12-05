@@ -19,7 +19,10 @@ import androidx.core.content.ContextCompat
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -131,7 +134,13 @@ private val PrismDarkColors = darkColorScheme(
 
 @Composable
 fun MainScreen(viewModel: MainViewModel) {
-    if (viewModel.themeStyle == "minimalist" || viewModel.themeStyle == "light") {
+    val gradientTheme = gradientThemeById(viewModel.themeStyle)
+    if (gradientTheme != null) {
+        // 渐变主题：局部 MaterialTheme，用渐变派生的配色（和标准深色一样只包这一屏）。
+        MaterialTheme(colorScheme = gradientTheme.scheme) {
+            MainScreenContent(viewModel)
+        }
+    } else if (viewModel.themeStyle == "minimalist" || viewModel.themeStyle == "light") {
         // Minimalist 走全局 MdmTheme 的深灰配色；浅色走全局默认的浅色 Material 配色。
         MainScreenContent(viewModel)
     } else {
@@ -1109,6 +1118,7 @@ private fun DownloadsTab(
                         task = task,
                         position = index + 1,
                         taskCount = tasks.size,
+                        gradientTheme = gradientThemeById(viewModel.themeStyle),
                         selected = task.id in selectedTaskIds,
                         selectionMode = selectedTaskIds.isNotEmpty(),
                         onClick = { onTaskClick(task) },
@@ -1191,8 +1201,8 @@ private fun QueuesTab(viewModel: MainViewModel) {
                     Slider(
                         value = viewModel.maxConnections.toFloat(),
                         onValueChange = { viewModel.updateMaxConnections(it.toInt()) },
-                        valueRange = 1f..16f,
-                        steps = 14
+                        valueRange = 1f..32f,
+                        steps = 30
                     )
                     Text(
                         "m3u8 同时下载的分片数：${viewModel.hlsParallelSegments}",
@@ -1999,10 +2009,74 @@ private fun readDailySnapshot(context: Context, days: Int): DailyStatsSnapshot {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
+/**
+ * 任务进度条：渐变主题下用 4 色渐变填充（不确定进度时渐变段左右滑动），
+ * 其他主题沿用原来的 LinearProgressIndicator。
+ */
+@Composable
+private fun TaskProgressBar(
+    gradient: GradientThemeDef?,
+    progress: Float?,
+    color: Color,
+    trackColor: Color
+) {
+    val modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp))
+    if (gradient == null) {
+        if (progress != null) {
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = modifier,
+                color = color,
+                trackColor = trackColor
+            )
+        } else {
+            LinearProgressIndicator(
+                modifier = modifier,
+                color = color,
+                trackColor = trackColor
+            )
+        }
+        return
+    }
+    val brush = Brush.horizontalGradient(gradient.stops)
+    if (progress != null) {
+        Box(modifier = modifier.background(trackColor)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(progress.coerceIn(0f, 1f))
+                    .fillMaxHeight()
+                    .background(brush)
+            )
+        }
+    } else {
+        BoxWithConstraints(modifier = modifier.background(trackColor)) {
+            val segmentWidth = maxWidth * 0.4f
+            val infinite = rememberInfiniteTransition(label = "indeterminateGradient")
+            val offset by infinite.animateFloat(
+                initialValue = -0.4f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 1200, easing = LinearEasing),
+                    repeatMode = RepeatMode.Restart
+                ),
+                label = "indeterminateOffset"
+            )
+            Box(
+                modifier = Modifier
+                    .width(segmentWidth)
+                    .fillMaxHeight()
+                    .offset(x = maxWidth * offset)
+                    .background(brush)
+            )
+        }
+    }
+}
+
 private fun DownloadTaskCard(
     task: DownloadTask,
     position: Int,
     taskCount: Int,
+    gradientTheme: GradientThemeDef?,
     selected: Boolean,
     selectionMode: Boolean,
     onClick: () -> Unit,
@@ -2186,22 +2260,23 @@ private fun DownloadTaskCard(
                 }
             }
             if (task.totalBytes > 0uL) {
-                LinearProgressIndicator(
-                    progress = { animatedProgress },
-                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                TaskProgressBar(
+                    gradient = gradientTheme,
+                    progress = animatedProgress,
                     color = progressColor,
                     trackColor = if (minimalist) Color(0xFF212121) else MaterialTheme.colorScheme.surfaceVariant
                 )
             } else if (task.state == DownloadState.DOWNLOADING || task.state == DownloadState.QUEUED) {
-                LinearProgressIndicator(
-                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                TaskProgressBar(
+                    gradient = gradientTheme,
+                    progress = null,
                     color = progressColor,
                     trackColor = if (minimalist) Color(0xFF212121) else MaterialTheme.colorScheme.surfaceVariant
                 )
             } else {
-                LinearProgressIndicator(
-                    progress = { if (task.state == DownloadState.COMPLETED) 1f else 0f },
-                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                TaskProgressBar(
+                    gradient = gradientTheme,
+                    progress = if (task.state == DownloadState.COMPLETED) 1f else 0f,
                     color = progressColor,
                     trackColor = if (minimalist) Color(0xFF212121) else MaterialTheme.colorScheme.surfaceVariant
                 )
@@ -2827,6 +2902,23 @@ private fun SettingsDialog(
                             onClick = { onThemeStyleChange("minimalist") },
                             label = { Text("Minimalist") }
                         )
+                        for (theme in GradientThemes) {
+                            FilterChip(
+                                selected = themeStyle == theme.id,
+                                onClick = { onThemeStyleChange(theme.id) },
+                                label = {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Box(
+                                            modifier = Modifier.size(14.dp)
+                                                .clip(RoundedCornerShape(3.dp))
+                                                .background(Brush.horizontalGradient(theme.stops))
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(theme.name)
+                                    }
+                                }
+                            )
+                        }
                     }
                     Text(
                         "Minimalist 使用深灰纯色界面、青绿色图标区和暖黄进度线。",

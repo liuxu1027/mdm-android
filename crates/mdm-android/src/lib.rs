@@ -578,7 +578,7 @@ impl DownloadEngine {
             reason: "无效的 URL".into(),
         })?;
         match parsed.scheme() {
-            "http" | "https" | "ftp" => {}
+            "http" | "https" | "ftp" | "ftps" | "ftpes" => {}
             other => {
                 return Err(MdmError::InvalidInput {
                     reason: format!("不支持的协议: {other}"),
@@ -1157,7 +1157,7 @@ impl DownloadEngine {
         }
         match task.kind {
             DownloadKind::Http => match parsed.scheme() {
-                "http" | "https" | "ftp" => {}
+                "http" | "https" | "ftp" | "ftps" | "ftpes" => {}
                 other => {
                     return Err(MdmError::InvalidInput {
                         reason: format!("不支持的协议: {other}"),

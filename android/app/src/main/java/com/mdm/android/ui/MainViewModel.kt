@@ -65,7 +65,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         application.getSharedPreferences("mdm_settings", Context.MODE_PRIVATE)
 
     var themeStyle by mutableStateOf(
-        prefs.getString("theme_style", "default")?.takeIf { it == "minimalist" || it == "light" } ?: "default"
+        prefs.getString("theme_style", "default")?.takeIf { it == "minimalist" || it == "light" || gradientThemeById(it) != null } ?: "default"
     )
         private set
 
@@ -215,13 +215,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val style = when (value) {
             "minimalist" -> "minimalist"
             "light" -> "light"
-            else -> "default"
+            else -> if (gradientThemeById(value) != null) value else "default"
         }
         themeStyle = style
         prefs.edit().putString("theme_style", style).apply()
     }
 
-    /** 每任务默认连接数（1-16），新下载生效。 */
+    /** 每任务默认连接数（1-32），新下载生效。上限 32 = 上游引擎 MAX_CONNECTIONS（IDM 也是 32）。 */
     var maxConnections by mutableStateOf(prefs.getInt("max_connections", 8))
         private set
 
@@ -266,7 +266,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateMaxConnections(value: Int) {
-        val v = value.coerceIn(1, 16)
+        val v = value.coerceIn(1, 32)
         maxConnections = v
         prefs.edit().putInt("max_connections", v).apply()
         EngineRegistry.engine?.setDefaultConnections(v.toUInt())
