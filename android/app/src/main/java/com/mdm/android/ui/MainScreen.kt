@@ -398,7 +398,6 @@ fun MainScreen(viewModel: MainViewModel) {
                 )
                 1 -> QueuesTab(viewModel = viewModel)
                 2 -> GrabberTab(
-                    onOpenAddDialog = { showAddDialog = true },
                     onPickTorrentFile = { torrentFilePicker.launch(arrayOf("application/x-bittorrent")) },
                     onSubmitMagnet = { magnet ->
                         viewModel.startMagnetPicker(magnet)
@@ -1037,7 +1036,6 @@ private fun QueuesTab(viewModel: MainViewModel) {
  */
 @Composable
 private fun GrabberTab(
-    onOpenAddDialog: () -> Unit,
     onPickTorrentFile: () -> Unit,
     onSubmitMagnet: (String) -> Unit
 ) {
@@ -1097,27 +1095,6 @@ private fun GrabberTab(
                         onClick = onPickTorrentFile,
                         modifier = Modifier.fillMaxWidth().height(48.dp)
                     ) { Text("点击选择手机中的 .torrent 文件") }
-                }
-            }
-        }
-        item {
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("HTTP / YouTube / 剧集页", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        "直链、m3u8、YouTube 与 ppnix 剧集页都在添加对话框里处理：单条 YouTube 链接可挑清晰度，剧集页自动读出各集，多行粘贴一次加多个任务。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        OutlinedButton(onClick = onOpenAddDialog, modifier = Modifier.weight(1f)) { Text("HTTP / 多行粘贴") }
-                        OutlinedButton(onClick = onOpenAddDialog, modifier = Modifier.weight(1f)) { Text("YouTube / 剧集页") }
-                    }
                 }
             }
         }
