@@ -21,12 +21,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -34,7 +35,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
@@ -51,12 +51,18 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.BarChart
+import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -240,13 +246,14 @@ fun MainScreen(viewModel: MainViewModel) {
         }
     }
 
-    val filteredTasks = remember(tasks, selectedTab) {
-        when (selectedTab) {
-            1 -> tasks.filter {
+    var downloadFilter by remember { mutableStateOf("all") }
+    val filteredTasks = remember(tasks, downloadFilter) {
+        when (downloadFilter) {
+            "downloading" -> tasks.filter {
                 it.state == DownloadState.DOWNLOADING || it.state == DownloadState.QUEUED
             }
-            2 -> tasks.filter { it.kind == DownloadKind.HLS || it.kind == DownloadKind.YOUTUBE }
-            3 -> tasks.filter { it.kind != DownloadKind.HLS && it.kind != DownloadKind.YOUTUBE }
+            "paused" -> tasks.filter { it.state == DownloadState.PAUSED }
+            "completed" -> tasks.filter { it.state == DownloadState.COMPLETED }
             else -> tasks
         }
     }
@@ -260,6 +267,8 @@ fun MainScreen(viewModel: MainViewModel) {
         it.state == DownloadState.COMPLETED || it.state == DownloadState.FAILED
     }
 
+    val totalSpeed = tasks.filter { it.state == DownloadState.DOWNLOADING }
+        .sumOf { it.speedBytesPerSec.toLong() }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -294,6 +303,23 @@ fun MainScreen(viewModel: MainViewModel) {
                             Icon(Icons.Default.Close, contentDescription = "退出多选")
                         }
                     } else {
+                        Text(
+                            text = formatSpeed(totalSpeed),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(end = 8.dp)
+                        )
+                        IconButton(onClick = {
+                            viewModel.updateThemeStyle(
+                                if (viewModel.themeStyle == "minimalist") "default" else "minimalist"
+                            )
+                        }) {
+                            Icon(
+                                if (viewModel.themeStyle == "minimalist") Icons.Rounded.LightMode
+                                else Icons.Rounded.DarkMode,
+                                contentDescription = "切换主题"
+                            )
+                        }
                         if (hasFinished) {
                             IconButton(onClick = { viewModel.clearFinished() }) {
                                 Icon(Icons.Default.Clear, contentDescription = "清除已完成")
@@ -312,49 +338,74 @@ fun MainScreen(viewModel: MainViewModel) {
             )
         },
         floatingActionButton = {
-            FloatingActionButton(onClick = { showAddDialog = true }) {
-                Icon(Icons.Default.Add, contentDescription = "添加下载")
+            if (selectedTab == 0) {
+                ExtendedFloatingActionButton(
+                    onClick = { showAddDialog = true },
+                    icon = { Icon(Icons.Rounded.Add, contentDescription = null) },
+                    text = { Text("新建下载") },
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                )
+            }
+        },
+        bottomBar = {
+            NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                NavigationBarItem(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0; selectedTaskIds = emptySet() },
+                    icon = { Icon(Icons.Rounded.Download, contentDescription = null) },
+                    label = { Text("下载") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1; selectedTaskIds = emptySet() },
+                    icon = { Icon(Icons.Rounded.Layers, contentDescription = null) },
+                    label = { Text("队列") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2; selectedTaskIds = emptySet() },
+                    icon = { Icon(Icons.Rounded.Link, contentDescription = null) },
+                    label = { Text("解析") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 3,
+                    onClick = { selectedTab = 3; selectedTaskIds = emptySet() },
+                    icon = { Icon(Icons.Rounded.BarChart, contentDescription = null) },
+                    label = { Text("统计") }
+                )
             }
         }
     ) { padding ->
-        Column(modifier = Modifier.padding(padding).fillMaxSize()) {
-            TabRow(selectedTabIndex = selectedTab) {
-                Tab(selected = selectedTab == 0, onClick = { selectedTab = 0; selectedTaskIds = emptySet() }, text = { Text("全部") })
-                Tab(selected = selectedTab == 1, onClick = { selectedTab = 1; selectedTaskIds = emptySet() }, text = { Text("下载中") })
-                Tab(selected = selectedTab == 2, onClick = { selectedTab = 2; selectedTaskIds = emptySet() }, text = { Text("视频") })
-                Tab(selected = selectedTab == 3, onClick = { selectedTab = 3; selectedTaskIds = emptySet() }, text = { Text("其他") })
-            }
-
-            if (filteredTasks.isEmpty()) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("点击右下角 + 添加 HTTP、磁力或 m3u8 视频链接", style = MaterialTheme.typography.bodyMedium)
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    // 单列全宽窄行，底部为悬浮添加按钮留出空间。
-                    contentPadding = PaddingValues(start = 8.dp, top = 8.dp, end = 8.dp, bottom = 88.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    itemsIndexed(filteredTasks, key = { _, task -> task.id }) { index, task ->
-                        DownloadTaskCard(
-                            task = task,
-                            position = index + 1,
-                            taskCount = filteredTasks.size,
-                            selected = task.id in selectedTaskIds,
-                            selectionMode = selectedTaskIds.isNotEmpty(),
-                            onClick = {
-                                if (selectedTaskIds.isNotEmpty()) {
-                                    selectedTaskIds = if (task.id in selectedTaskIds) selectedTaskIds - task.id
-                                    else selectedTaskIds + task.id
-                                } else selectedTaskId = task.id
-                            },
-                            onLongClick = { selectedTaskIds = selectedTaskIds + task.id },
-                            onPause = { viewModel.pause(task.id) },
-                            onResume = { viewModel.resume(task.id) }
-                        )
+        Box(modifier = Modifier.padding(padding).fillMaxSize()) {
+            when (selectedTab) {
+                0 -> DownloadsTab(
+                    tasks = filteredTasks,
+                    allTasks = tasks,
+                    downloadFilter = downloadFilter,
+                    onFilterChange = { downloadFilter = it },
+                    selectedTaskIds = selectedTaskIds,
+                    onAddClick = { showAddDialog = true },
+                    onTaskClick = { task ->
+                        if (selectedTaskIds.isNotEmpty()) {
+                            selectedTaskIds = if (task.id in selectedTaskIds) selectedTaskIds - task.id
+                            else selectedTaskIds + task.id
+                        } else selectedTaskId = task.id
+                    },
+                    onTaskLongClick = { task -> selectedTaskIds = selectedTaskIds + task.id },
+                    onPause = { viewModel.pause(it) },
+                    onResume = { viewModel.resume(it) }
+                )
+                1 -> QueuesTab(viewModel = viewModel)
+                2 -> GrabberTab(
+                    onOpenAddDialog = { showAddDialog = true },
+                    onPickTorrentFile = { torrentFilePicker.launch(arrayOf("application/x-bittorrent")) },
+                    onSubmitMagnet = { magnet ->
+                        viewModel.startMagnetPicker(magnet)
+                        selectedTab = 0
                     }
-                }
+                )
+                3 -> StatsTab(viewModel = viewModel, tasks = tasks)
             }
         }
     }
@@ -815,6 +866,389 @@ fun MainScreen(viewModel: MainViewModel) {
     }
 }
 
+/**
+ * 下载标签（Prism 的 DownloadsTab 样式）：顶部状态筛选 chips + 圆角任务卡片。
+ * 任务详情仍是原来的 AlertDialog（点卡片弹出），全部操作原样保留。
+ */
+@Composable
+private fun DownloadsTab(
+    tasks: List<DownloadTask>,
+    allTasks: List<DownloadTask>,
+    downloadFilter: String,
+    onFilterChange: (String) -> Unit,
+    selectedTaskIds: Set<String>,
+    onAddClick: () -> Unit,
+    onTaskClick: (DownloadTask) -> Unit,
+    onTaskLongClick: (DownloadTask) -> Unit,
+    onPause: (String) -> Unit,
+    onResume: (String) -> Unit
+) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            items(listOf("all" to "全部", "downloading" to "下载中", "paused" to "已暂停", "completed" to "已完成")) { (id, label) ->
+                FilterChip(
+                    selected = downloadFilter == id,
+                    onClick = { onFilterChange(id) },
+                    label = { Text(label) }
+                )
+            }
+        }
+        if (allTasks.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.Download,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(48.dp)
+                        )
+                        Text("暂无下载任务", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "点击右下角 + 添加 HTTP、磁力或 m3u8 视频链接",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Button(onClick = onAddClick) { Text("新建第一个下载") }
+                    }
+                }
+            }
+        } else if (tasks.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("当前筛选下没有任务", style = MaterialTheme.typography.bodyMedium)
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, top = 8.dp, end = 16.dp, bottom = 88.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                itemsIndexed(tasks, key = { _, task -> task.id }) { index, task ->
+                    DownloadTaskCard(
+                        task = task,
+                        position = index + 1,
+                        taskCount = tasks.size,
+                        selected = task.id in selectedTaskIds,
+                        selectionMode = selectedTaskIds.isNotEmpty(),
+                        onClick = { onTaskClick(task) },
+                        onLongClick = { onTaskLongClick(task) },
+                        onPause = { onPause(task.id) },
+                        onResume = { onResume(task.id) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 队列标签：mdm 没有 Prism 那种多队列/命名队列，只有一张“主下载队列”卡片，
+ * 三个滑杆直接接设置里的同名选项；再加一张“定时调度”占位卡片（暂不支持，不编造功能）。
+ */
+@Composable
+private fun QueuesTab(viewModel: MainViewModel) {
+    LazyColumn(
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("主下载队列", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "同时开始任务数：${viewModel.maxConcurrentTasks} 个任务",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Slider(
+                        value = viewModel.maxConcurrentTasks.toFloat(),
+                        onValueChange = { viewModel.updateMaxConcurrentTasks(it.toInt()) },
+                        valueRange = 1f..8f,
+                        steps = 6
+                    )
+                    Text(
+                        "每任务连接数：${viewModel.maxConnections}",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Slider(
+                        value = viewModel.maxConnections.toFloat(),
+                        onValueChange = { viewModel.updateMaxConnections(it.toInt()) },
+                        valueRange = 1f..16f,
+                        steps = 14
+                    )
+                    Text(
+                        "m3u8 同时下载的分片数：${viewModel.hlsParallelSegments}",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Slider(
+                        value = viewModel.hlsParallelSegments.toFloat(),
+                        onValueChange = { viewModel.updateHlsParallelSegments(it.toInt()) },
+                        valueRange = 4f..16f,
+                        steps = 11
+                    )
+                    Text(
+                        "超过数量的任务会排队等待；滑杆改动立即生效，新下载按新值执行",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+        item {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("定时调度", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "暂不支持：mdm 目前没有按时间段自动开始/停止的队列调度，需要的话以后再加。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 解析标签：磁力直加（走原来的 startMagnetPicker，直接全下，不弹文件选择）、
+ * .torrent 文件导入（走原来的 addTorrentFile + 文件选择对话框），
+ * HTTP/多行粘贴与 YouTube/剧集页仍走原来的添加对话框（不在这里重写解析逻辑）。
+ */
+@Composable
+private fun GrabberTab(
+    onOpenAddDialog: () -> Unit,
+    onPickTorrentFile: () -> Unit,
+    onSubmitMagnet: (String) -> Unit
+) {
+    var magnetInput by remember { mutableStateOf("") }
+    LazyColumn(
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("磁力链接解析 (Magnet)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "粘贴 magnet:? 链接直接加入下载；多文件种子直接全下（.torrent 文件才弹列表勾选）。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = magnetInput,
+                        onValueChange = { magnetInput = it },
+                        label = { Text("magnet:?xt=urn:btih:...") },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 3
+                    )
+                    Button(
+                        onClick = {
+                            if (magnetInput.isNotBlank()) {
+                                onSubmitMagnet(magnetInput)
+                                magnetInput = ""
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().height(48.dp)
+                    ) { Text("解析并添加任务") }
+                }
+            }
+        }
+        item {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("导入本地 .torrent 文件", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "单文件直接下载，多文件会弹列表让您勾选。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedButton(
+                        onClick = onPickTorrentFile,
+                        modifier = Modifier.fillMaxWidth().height(48.dp)
+                    ) { Text("点击选择手机中的 .torrent 文件") }
+                }
+            }
+        }
+        item {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("HTTP / YouTube / 剧集页", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "直链、m3u8、YouTube 与 ppnix 剧集页都在添加对话框里处理：单条 YouTube 链接可挑清晰度，剧集页自动读出各集，多行粘贴一次加多个任务。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(onClick = onOpenAddDialog, modifier = Modifier.weight(1f)) { Text("HTTP / 多行粘贴") }
+                        OutlinedButton(onClick = onOpenAddDialog, modifier = Modifier.weight(1f)) { Text("YouTube / 剧集页") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 统计标签：全部数据都从现有任务列表和设置里算，不新增引擎接口。
+ * Prism 的 6 色强调色 mdm 主题不支持，不接；主题样式只保留标准/Minimalist。
+ */
+@Composable
+private fun StatsTab(viewModel: MainViewModel, tasks: List<DownloadTask>) {
+    val totalDone = tasks.sumOf { it.downloadedBytes.toLong() }
+    val totalSpeed = tasks.filter { it.state == DownloadState.DOWNLOADING }
+        .sumOf { it.speedBytesPerSec.toLong() }
+    val activeCount = tasks.count {
+        it.state == DownloadState.DOWNLOADING || it.state == DownloadState.QUEUED
+    }
+    val doneCount = tasks.count { it.state == DownloadState.COMPLETED }
+    val pausedCount = tasks.count { it.state == DownloadState.PAUSED }
+    val failedCount = tasks.count { it.state == DownloadState.FAILED }
+    val speedOptions = listOf(
+        0L to "不限速",
+        512L * 1024 to "512 KB/s",
+        2L * 1024 * 1024 to "2 MB/s",
+        5L * 1024 * 1024 to "5 MB/s"
+    )
+    LazyColumn(
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        item {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("累计传输量", style = MaterialTheme.typography.labelMedium)
+                    Text(
+                        text = formatSize(totalDone),
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "当前总速度 ${formatSpeed(totalSpeed)} · 进行中 $activeCount · 已完成 $doneCount · 已暂停 $pausedCount · 失败 $failedCount",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+        item {
+            Text("分类流量", style = MaterialTheme.typography.titleSmall)
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        DownloadKind.HTTP to "HTTP",
+                        DownloadKind.TORRENT_MAGNET to "磁力链接",
+                        DownloadKind.TORRENT_FILE to "Torrent 文件",
+                        DownloadKind.HLS to "HLS 视频",
+                        DownloadKind.YOUTUBE to "YouTube"
+                    ).forEach { (kind, label) ->
+                        val kindTasks = tasks.filter { it.kind == kind }
+                        val bytes = kindTasks.sumOf { it.downloadedBytes.toLong() }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(label, style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "${kindTasks.size} 个任务 · ${formatSize(bytes)}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        item {
+            Text("全局速度上限", style = MaterialTheme.typography.titleSmall)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+                items(speedOptions) { (bps, label) ->
+                    FilterChip(
+                        selected = viewModel.speedLimitBps == bps,
+                        onClick = { viewModel.updateSpeedLimitBps(bps) },
+                        label = { Text(label) }
+                    )
+                }
+            }
+        }
+        item {
+            Text("上传限速（磁力做种）", style = MaterialTheme.typography.titleSmall)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+                items(speedOptions) { (bps, label) ->
+                    FilterChip(
+                        selected = viewModel.uploadLimitBps == bps,
+                        onClick = { viewModel.updateUploadLimitBps(bps) },
+                        label = { Text(label) }
+                    )
+                }
+            }
+        }
+        item {
+            Text("外观主题", style = MaterialTheme.typography.titleSmall)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+                items(listOf("default" to "标准", "minimalist" to "Minimalist")) { (style, label) ->
+                    FilterChip(
+                        selected = viewModel.themeStyle == style,
+                        onClick = { viewModel.updateThemeStyle(style) },
+                        label = { Text(label) }
+                    )
+                }
+            }
+            Text(
+                "Minimalist 使用深灰纯色界面、青绿色图标区和暖黄进度线。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 8.dp)
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DownloadTaskCard(
@@ -876,68 +1310,30 @@ private fun DownloadTaskCard(
     } else null
     val minimalist = MaterialTheme.colorScheme.primary == Color(0xFFFED54F)
     val progressColor = if (minimalist) Color(0xFFFED54F) else MaterialTheme.colorScheme.primary
-    val leadingColor = if (minimalist) Color(0xFF508F89) else MaterialTheme.colorScheme.secondaryContainer
-    val rowProgress = if (task.state == DownloadState.COMPLETED) 1f else animatedProgress
     val rowBaseColor = if (selected) MaterialTheme.colorScheme.secondaryContainer
     else MaterialTheme.colorScheme.surface
-    val defaultLeadingColor = MaterialTheme.colorScheme.secondaryContainer
-    val rowModifier = Modifier.fillMaxWidth().height(64.dp).then(
-        if (minimalist) Modifier else Modifier.drawBehind {
-            drawRect(color = rowBaseColor)
-            val iconWidth = 38.dp.toPx().coerceAtMost(size.width)
-            drawRect(color = defaultLeadingColor, size = Size(iconWidth, size.height))
-            if (rowProgress > 0f) {
-                drawRect(
-                    color = Color(0xFF508F89),
-                    size = Size(size.width * rowProgress, size.height)
-                )
-            }
-        }
-    )
     val (taskIcon, taskIconDescription) = taskFileIcon(task)
 
     Card(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(4.dp),
-        colors = CardDefaults.cardColors(containerColor = rowBaseColor)
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = rowBaseColor),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
     ) {
         Column(
             modifier = Modifier.fillMaxWidth().combinedClickable(
                 onClick = onClick,
                 onLongClick = onLongClick
-            )
+            ).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (task.totalBytes > 0uL) {
-                LinearProgressIndicator(
-                    progress = { animatedProgress },
-                    modifier = Modifier.fillMaxWidth().height(3.dp),
-                    color = progressColor,
-                    trackColor = if (minimalist) Color(0xFF212121) else MaterialTheme.colorScheme.surfaceVariant
-                )
-            } else if (task.state == DownloadState.DOWNLOADING || task.state == DownloadState.QUEUED) {
-                LinearProgressIndicator(
-                    modifier = Modifier.fillMaxWidth().height(3.dp),
-                    color = progressColor,
-                    trackColor = if (minimalist) Color(0xFF212121) else MaterialTheme.colorScheme.surfaceVariant
-                )
-            } else {
-                LinearProgressIndicator(
-                    progress = { if (task.state == DownloadState.COMPLETED) 1f else 0f },
-                    modifier = Modifier.fillMaxWidth().height(3.dp),
-                    color = progressColor,
-                    trackColor = if (minimalist) Color(0xFF212121) else MaterialTheme.colorScheme.surfaceVariant
-                )
-            }
-            Box(modifier = rowModifier) {
-                Row(
-                    modifier = Modifier.fillMaxSize(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)
-                ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
                 Box(
-                    modifier = Modifier.width(38.dp).fillMaxHeight().then(
-                        if (minimalist) Modifier.background(leadingColor) else Modifier
-                    ),
+                    modifier = Modifier.size(38.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     if (selectionMode) {
@@ -1041,6 +1437,26 @@ private fun DownloadTaskCard(
                     }
                 }
             }
+            if (task.totalBytes > 0uL) {
+                LinearProgressIndicator(
+                    progress = { animatedProgress },
+                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                    color = progressColor,
+                    trackColor = if (minimalist) Color(0xFF212121) else MaterialTheme.colorScheme.surfaceVariant
+                )
+            } else if (task.state == DownloadState.DOWNLOADING || task.state == DownloadState.QUEUED) {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                    color = progressColor,
+                    trackColor = if (minimalist) Color(0xFF212121) else MaterialTheme.colorScheme.surfaceVariant
+                )
+            } else {
+                LinearProgressIndicator(
+                    progress = { if (task.state == DownloadState.COMPLETED) 1f else 0f },
+                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                    color = progressColor,
+                    trackColor = if (minimalist) Color(0xFF212121) else MaterialTheme.colorScheme.surfaceVariant
+                )
             }
         }
     }
