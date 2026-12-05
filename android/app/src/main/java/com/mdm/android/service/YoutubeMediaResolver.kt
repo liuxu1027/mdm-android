@@ -31,7 +31,8 @@ data class YoutubeMediaEntry(
     val durationSeconds: Double?,
     val formats: List<YoutubeMediaFormat>,
     val subtitleLanguages: List<String>,
-    val automaticSubtitleLanguages: List<String>
+    val automaticSubtitleLanguages: List<String>,
+    val thumbnail: String? = null
 ) {
     val allSubtitleLanguages: List<String>
         get() = (subtitleLanguages + automaticSubtitleLanguages).distinct()
@@ -117,6 +118,40 @@ object YoutubeMediaResolver {
                 audioOnly = audioOnly
             )
         }
+    }
+
+    /** 精确格式选择：单视频 Hazel 样式弹窗用。视频流自带音频时只下该格式；
+     * 分离的视频流配码率最高的音频流（Lite 无 ffmpeg 时调用方只放行自带音频的格式）。 */
+    fun exactSpec(
+        entry: YoutubeMediaEntry,
+        videoFormat: YoutubeMediaFormat?,
+        audioFormat: YoutubeMediaFormat?,
+        subtitleLanguageOverride: String? = null
+    ): YoutubeDownloadSpec? {
+        if (videoFormat == null && audioFormat == null) return null
+        if (videoFormat == null) {
+            return YoutubeDownloadSpec(
+                url = entry.url,
+                title = entry.title,
+                formatSelector = audioFormat!!.formatId,
+                subtitleLanguage = null,
+                audioOnly = true
+            )
+        }
+        val selector = if (hasAudio(videoFormat)) {
+            videoFormat.formatId
+        } else {
+            val audio = entry.formats.filter(::isAudio).maxWithOrNull(audioComparator)
+            if (audio != null) "${videoFormat.formatId}+${audio.formatId}"
+            else "${videoFormat.formatId}+bestaudio"
+        }
+        return YoutubeDownloadSpec(
+            url = entry.url,
+            title = entry.title,
+            formatSelector = selector,
+            subtitleLanguage = chooseSubtitle(entry, subtitleLanguageOverride),
+            audioOnly = false
+        )
     }
 
     /** Best available estimate for the selected video/audio tiers, when yt-dlp exposed sizes. */
@@ -226,7 +261,8 @@ object YoutubeMediaResolver {
             durationSeconds = node.decimal("duration"),
             formats = formats,
             subtitleLanguages = languageKeys(node.optJSONObject("subtitles")),
-            automaticSubtitleLanguages = languageKeys(node.optJSONObject("automatic_captions"))
+            automaticSubtitleLanguages = languageKeys(node.optJSONObject("automatic_captions")),
+            thumbnail = node.text("thumbnail")
         )
     }
 

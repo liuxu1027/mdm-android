@@ -243,7 +243,7 @@ fun YoutubePickerDialog(
 }
 
 @Composable
-private fun <T> ChoiceDropdown(
+internal fun <T> ChoiceDropdown(
     title: String,
     options: List<ChoiceOption<T>>,
     selectedIndex: Int,
@@ -324,7 +324,7 @@ private fun YoutubeEntryRow(
     }
 }
 
-private fun formatSize(bytes: Long): String = when {
+internal fun formatSize(bytes: Long): String = when {
     bytes >= 1024L * 1024 * 1024 -> String.format("%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
     bytes >= 1024L * 1024 -> String.format("%.1f MB", bytes / (1024.0 * 1024.0))
     bytes >= 1024 -> String.format("%.1f KB", bytes / 1024.0)
@@ -332,7 +332,7 @@ private fun formatSize(bytes: Long): String = when {
 }
 
 private data class HeightOption(val label: String, val height: Int)
-private data class ChoiceOption<T>(val label: String, val value: T)
+internal data class ChoiceOption<T>(val label: String, val value: T)
 
 private class PickerState(result: YoutubeResolveResult) {
     val entries: List<YoutubeMediaEntry> = result.entries

@@ -593,14 +593,27 @@ private fun MainScreenContent(viewModel: MainViewModel) {
                 TextButton(onClick = { viewModel.dismissYoutubePicker() }) { Text("关闭") }
             }
         )
-        is YoutubeResolveUiState.Ready -> YoutubePickerDialog(
-            result = state.result,
-            ffmpegEnabled = YoutubeRuntime.ffmpegEnabled,
-            initialTargetHeight = state.initialTargetHeight,
-            initialAudioCeiling = state.initialAudioCeiling,
-            onDismiss = { viewModel.dismissYoutubePicker() },
-            onDownload = { viewModel.addYoutubeDownloads(it) }
-        )
+        is YoutubeResolveUiState.Ready -> if (state.result.isPlaylist) {
+            // 播放列表保留现有：勾选条目 + 统一清晰度。
+            YoutubePickerDialog(
+                result = state.result,
+                ffmpegEnabled = YoutubeRuntime.ffmpegEnabled,
+                initialTargetHeight = state.initialTargetHeight,
+                initialAudioCeiling = state.initialAudioCeiling,
+                onDismiss = { viewModel.dismissYoutubePicker() },
+                onDownload = { viewModel.addYoutubeDownloads(it) }
+            )
+        } else {
+            // 单视频走 Hazel 样式：底部弹出，精确选格式。
+            HazelYoutubePickerSheet(
+                result = state.result,
+                ffmpegEnabled = YoutubeRuntime.ffmpegEnabled,
+                downloadDir = viewModel.downloadDir,
+                initialTargetHeight = state.initialTargetHeight,
+                onDismiss = { viewModel.dismissYoutubePicker() },
+                onDownload = { viewModel.addYoutubeDownloads(it) }
+            )
+        }
     }
 
     // 磁力文件选择：单文件不弹框（直接下），多文件才弹列表让用户勾选。
