@@ -1588,7 +1588,7 @@ private fun StatsTab(viewModel: MainViewModel, tasks: List<DownloadTask>) {
     val kpiCompleted = snapshot.days.sumOf { it.count } +
         tasks.count { it.state == DownloadState.COMPLETED && it.id !in countedIds }
     val kpiFiles = snapshot.days.sumOf { it.count } +
-        tasks.count { it.downloadedBytes > 0L && it.id !in countedIds }
+        tasks.count { it.downloadedBytes > 0uL && it.id !in countedIds }
     val heatDays = remember(tasks) { readDailySnapshot(context, 49).days }
     // 速度趋势：本页可见期间每 2 秒采一次总速度，保留最近 60 个点（约 2 分钟）。
     val speedSamples = remember { mutableStateListOf<Long>() }
