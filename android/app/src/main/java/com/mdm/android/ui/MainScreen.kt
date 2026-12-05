@@ -198,23 +198,35 @@ fun MainScreen(viewModel: MainViewModel) {
         (context as? Activity)?.finish()
     }
 
-    // 自动关闭（下完就关，等 5 秒）：本会话里出现过下载中的任务，之后最后一个下载完成、
-    // 且没有下载中/排队/暂停/失败的任务时，等 5 秒确认没新任务，再退出。
-    // 启动时列表里只有已完成任务不会触发；暂停/失败的任务算“还有任务”，不触发。
-    var autoCloseArmed by remember { mutableStateOf(false) }
-    var autoCloseSeenCompleted by remember { mutableIntStateOf(0) }
+    // 自动关闭（下完就关，等 5 秒）：只要有一个任务刚从“没下完”变成“已完成”，
+    // 且此刻没有下载中/排队/暂停/失败的任务，等 5 秒确认没新任务，再退出。
+    // 打开应用时列表里本来就全是已完成的老任务，不会误触发；暂停/失败的任务算“还有任务”，不触发。
+    // 注意：不能用“见过下载中”来触发——下载太快、界面还没看到下载中就下完了，
+    // 或者下完时应用不在前台，触发条件就丢了，而且再也不会补。
+    var previousTaskStates by remember { mutableStateOf<Map<String, DownloadState>>(emptyMap()) }
+    var pendingAutoClose by remember { mutableStateOf(false) }
     LaunchedEffect(tasks) {
-        if (tasks.any { it.state == DownloadState.DOWNLOADING }) {
-            autoCloseArmed = true
+        val currentStates = tasks.associate { it.id to it.state }
+        val justFinished = tasks.any {
+            it.state == DownloadState.COMPLETED &&
+                previousTaskStates[it.id] != null &&
+                previousTaskStates[it.id] != DownloadState.COMPLETED
         }
-        val completed = tasks.count { it.state == DownloadState.COMPLETED }
+        previousTaskStates = currentStates
         val hasPending = tasks.any {
             it.state == DownloadState.DOWNLOADING ||
                 it.state == DownloadState.QUEUED ||
                 it.state == DownloadState.PAUSED ||
                 it.state == DownloadState.FAILED
         }
-        if (autoCloseArmed && completed > autoCloseSeenCompleted && !hasPending) {
+        if (hasPending) {
+            pendingAutoClose = false
+        } else if (justFinished) {
+            pendingAutoClose = true
+        }
+    }
+    LaunchedEffect(pendingAutoClose) {
+        if (pendingAutoClose) {
             delay(5000)
             val current = viewModel.tasks.value
             val stillClear = current.none {
@@ -224,8 +236,8 @@ fun MainScreen(viewModel: MainViewModel) {
                     it.state == DownloadState.FAILED
             }
             if (stillClear) doExit()
+            pendingAutoClose = false
         }
-        autoCloseSeenCompleted = completed
     }
 
     val filteredTasks = remember(tasks, selectedTab) {
@@ -1150,6 +1162,28 @@ private fun shareTask(context: Context, task: DownloadTask) {
     }
 }
 
+/**
+ * 用查看意图打开文件夹。系统“文件”才认 content://.../document/... 这种文件夹地址；
+ * 第三方文件管理器不认这个地址，只会打开到它上次停的位置。
+ * 所以先指定系统文件（Pixel 系是 com.google.android.documentsui，AOSP 是 com.android.documentsui），
+ * 两个都打不开再退回不指定包的通用方式（由系统按默认应用打开）。
+ */
+private fun openFolderUri(context: Context, folderUri: Uri, grantRead: Boolean = false) {
+    val base = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(folderUri, DocumentsContract.Document.MIME_TYPE_DIR)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (grantRead) addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    for (pkg in listOf("com.google.android.documentsui", "com.android.documentsui")) {
+        val opened = runCatching {
+            context.startActivity(Intent(base).setPackage(pkg))
+            true
+        }.getOrDefault(false)
+        if (opened) return
+    }
+    context.startActivity(base)
+}
+
 private fun openTaskFolder(context: Context, task: DownloadTask) {
     if (task.savePath.startsWith("content://")) {
         runCatching {
@@ -1164,10 +1198,7 @@ private fun openTaskFolder(context: Context, task: DownloadTask) {
             }
             // 用查看意图打开文件夹：ACTION_OPEN_DOCUMENT_TREE 是选文件夹的界面，
             // 点“打开文件夹”会进到选择存储位置，不是要的效果。
-            context.startActivity(Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(folderUri, DocumentsContract.Document.MIME_TYPE_DIR)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            })
+            openFolderUri(context, folderUri, grantRead = true)
         }.onFailure {
             Toast.makeText(context, "无法打开此系统目录，请在文件管理器中查看", Toast.LENGTH_LONG).show()
         }
@@ -1193,9 +1224,7 @@ private fun openTaskFolder(context: Context, task: DownloadTask) {
             // 点“打开文件夹”会进到选择存储位置，不是要的效果。
             // 这里不加 FLAG_GRANT_READ_URI_PERMISSION：这个地址是拼出来的，
             // 应用本来就没有它的使用权限，再去授权会直接报没权限；文件管理器自己就能打开。
-            context.startActivity(Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(folderUri, DocumentsContract.Document.MIME_TYPE_DIR)
-            })
+            openFolderUri(context, folderUri)
         }.onFailure {
             Toast.makeText(context, "无法打开下载文件夹：${it.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
         }
