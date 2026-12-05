@@ -71,6 +71,24 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -86,9 +104,47 @@ import uniffi.mdm_android.DownloadTask
 import uniffi.mdm_android.MagnetFileInfo
 import java.io.File
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+/**
+ * Prism 深色配色（照搬 AI Studio 网页版）：深藏青背景、深蓝灰卡片、亮蓝→青色强调。
+ * 只在 MainScreen 里局部使用（见下面的 MainScreen 包裹），不改全局 MdmTheme。
+ */
+private val PrismDarkColors = darkColorScheme(
+    primary = Color(0xFF38BDF8),
+    onPrimary = Color(0xFFFFFFFF),
+    primaryContainer = Color(0xFF0E7490),
+    onPrimaryContainer = Color(0xFFE0F2FE),
+    secondary = Color(0xFF22D3EE),
+    onSecondary = Color(0xFF062A33),
+    tertiary = Color(0xFFA78BFA),
+    background = Color(0xFF0A0F1E),
+    onBackground = Color(0xFFE6EDF7),
+    surface = Color(0xFF141D2E),
+    onSurface = Color(0xFFE6EDF7),
+    surfaceVariant = Color(0xFF1D2A40),
+    onSurfaceVariant = Color(0xFF93A5BD),
+    outline = Color(0xFF2C3E5A),
+    error = Color(0xFFF87171),
+    onError = Color(0xFF450A0A),
+    secondaryContainer = Color(0xFF164E63),
+    onSecondaryContainer = Color(0xFFA5F3FC)
+)
+
 @Composable
 fun MainScreen(viewModel: MainViewModel) {
+    if (viewModel.themeStyle == "minimalist") {
+        MainScreenContent(viewModel)
+    } else {
+        // 深色方案只包 MainScreen 这一屏（局部 MaterialTheme），
+        // 不动 MainActivity 的全局 MdmTheme，其他界面不受影响。
+        MaterialTheme(colorScheme = PrismDarkColors) {
+            MainScreenContent(viewModel)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@Composable
+private fun MainScreenContent(viewModel: MainViewModel) {
     val tasks by viewModel.tasks.collectAsState()
     var selectedTab by remember { mutableIntStateOf(0) }
     var showAddDialog by remember { mutableStateOf(false) }
@@ -246,15 +302,82 @@ fun MainScreen(viewModel: MainViewModel) {
         }
     }
 
-    var downloadFilter by remember { mutableStateOf("all") }
-    val filteredTasks = remember(tasks, downloadFilter) {
-        when (downloadFilter) {
-            "downloading" -> tasks.filter {
-                it.state == DownloadState.DOWNLOADING || it.state == DownloadState.QUEUED
+    // 每日统计（从本版开始积累）：任务刚从“没下完”变成“已完成”时，
+    // 把它的总字节数和完成数记到当天的累计里，供统计页的 7 天柱状图、热力图和 KPI 用。
+    // 和自动关闭是两段独立的检测，各记各的状态，互不影响。
+    var statsPrevStates by remember { mutableStateOf<Map<String, DownloadState>>(emptyMap()) }
+    LaunchedEffect(tasks) {
+        val prefs = context.getSharedPreferences("mdm_daily_stats", Context.MODE_PRIVATE)
+        val counted = prefs.getStringSet("counted_ids", emptySet())?.toMutableSet() ?: mutableSetOf()
+        val today = dayKey(System.currentTimeMillis())
+        var addBytes = 0L
+        var addCount = 0
+        tasks.forEach { task ->
+            if (task.state == DownloadState.COMPLETED &&
+                statsPrevStates[task.id] != null &&
+                statsPrevStates[task.id] != DownloadState.COMPLETED &&
+                task.id !in counted
+            ) {
+                addBytes += task.totalBytes.toLong()
+                addCount++
+                counted.add(task.id)
             }
-            "paused" -> tasks.filter { it.state == DownloadState.PAUSED }
-            "completed" -> tasks.filter { it.state == DownloadState.COMPLETED }
-            else -> tasks
+        }
+        if (addCount > 0) {
+            prefs.edit()
+                .putLong("bytes_$today", prefs.getLong("bytes_$today", 0L) + addBytes)
+                .putInt("count_$today", prefs.getInt("count_$today", 0) + addCount)
+                .putStringSet("counted_ids", counted)
+                .apply()
+        }
+        statsPrevStates = tasks.associate { it.id to it.state }
+    }
+
+    // 添加链接的统一提交逻辑（添加对话框与解析页媒体流输入框共用）：
+    // 单条 YouTube 走解析、单条 ppnix 剧集页走剧集解析、其余走批量添加；
+    // 裸 info-hash 先补成 magnet:? 链接。
+    val submitLink: (String, String?, Int?, Int?) -> Unit = { link, name, height, audio ->
+        val lines = link.lines().map { normalizeMagnetHash(it.trim()) }.filter { it.isNotEmpty() }
+        when {
+            lines.size == 1 && isYouTubePageLink(lines[0]) -> {
+                viewModel.addLink(lines[0], name, height, audio)
+            }
+            lines.size == 1 && isPpnixSeriesPage(lines[0]) -> {
+                Toast.makeText(context, "正在读取剧集信息…", Toast.LENGTH_SHORT).show()
+                viewModel.resolveSeriesPage(lines[0])
+            }
+            else -> {
+                val result = viewModel.addLinks(lines.joinToString("\n"), name)
+                val skipped = result.skippedYoutube + result.skippedSeries
+                if (result.added > 0 || skipped > 0) {
+                    val message = buildString {
+                        append("已添加 ${result.added} 个任务")
+                        if (skipped > 0) append("，跳过 $skipped 条（YouTube 链接和剧集页请逐条添加）")
+                    }
+                    Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    var downloadFilter by remember { mutableStateOf("all") }
+    var typeFilter by remember { mutableStateOf("all") }
+    var searchQuery by remember { mutableStateOf("") }
+    val filteredTasks = remember(tasks, downloadFilter, typeFilter, searchQuery) {
+        tasks.filter { task ->
+            val statusOk = when (downloadFilter) {
+                "downloading" -> task.state == DownloadState.DOWNLOADING
+                "queued" -> task.state == DownloadState.QUEUED
+                "paused" -> task.state == DownloadState.PAUSED
+                "completed" -> task.state == DownloadState.COMPLETED
+                else -> true
+            }
+            val typeOk = typeFilter == "all" || taskTypeCategory(task) == typeFilter
+            val query = searchQuery.trim()
+            val searchOk = query.isEmpty() ||
+                task.title.contains(query, ignoreCase = true) ||
+                task.sourceUrl.contains(query, ignoreCase = true)
+            statusOk && typeOk && searchOk
         }
     }
     LaunchedEffect(tasks) {
@@ -380,10 +503,15 @@ fun MainScreen(viewModel: MainViewModel) {
         Box(modifier = Modifier.padding(padding).fillMaxSize()) {
             when (selectedTab) {
                 0 -> DownloadsTab(
+                    viewModel = viewModel,
                     tasks = filteredTasks,
                     allTasks = tasks,
                     downloadFilter = downloadFilter,
                     onFilterChange = { downloadFilter = it },
+                    typeFilter = typeFilter,
+                    onTypeFilterChange = { typeFilter = it },
+                    searchQuery = searchQuery,
+                    onSearchChange = { searchQuery = it },
                     selectedTaskIds = selectedTaskIds,
                     onAddClick = { showAddDialog = true },
                     onTaskClick = { task ->
@@ -400,9 +528,11 @@ fun MainScreen(viewModel: MainViewModel) {
                 2 -> GrabberTab(
                     onPickTorrentFile = { torrentFilePicker.launch(arrayOf("application/x-bittorrent")) },
                     onSubmitMagnet = { magnet ->
-                        viewModel.startMagnetPicker(magnet)
+                        viewModel.startMagnetPicker(normalizeMagnetHash(magnet))
                         selectedTab = 0
-                    }
+                    },
+                    onSubmitMediaLink = { link -> submitLink(link, null, null, null) },
+                    onOpenAddDialog = { showAddDialog = true }
                 )
                 3 -> StatsTab(viewModel = viewModel, tasks = tasks)
             }
@@ -418,27 +548,7 @@ fun MainScreen(viewModel: MainViewModel) {
                 torrentFilePicker.launch(arrayOf("application/x-bittorrent"))
             },
             onConfirm = { link, name, height, audio ->
-                val lines = link.lines().map { it.trim() }.filter { it.isNotEmpty() }
-                when {
-                    lines.size == 1 && isYouTubePageLink(lines[0]) -> {
-                        viewModel.addLink(link, name, height, audio)
-                    }
-                    lines.size == 1 && isPpnixSeriesPage(lines[0]) -> {
-                        Toast.makeText(context, "正在读取剧集信息…", Toast.LENGTH_SHORT).show()
-                        viewModel.resolveSeriesPage(lines[0])
-                    }
-                    else -> {
-                        val result = viewModel.addLinks(link, name)
-                        val skipped = result.skippedYoutube + result.skippedSeries
-                        if (result.added > 0 || skipped > 0) {
-                            val message = buildString {
-                                append("已添加 ${result.added} 个任务")
-                                if (skipped > 0) append("，跳过 $skipped 条（YouTube 链接和剧集页请逐条添加）")
-                            }
-                            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
-                        }
-                    }
-                }
+                submitLink(link, name, height, audio)
                 showAddDialog = false
             }
         )
@@ -866,15 +976,20 @@ fun MainScreen(viewModel: MainViewModel) {
 }
 
 /**
- * 下载标签（Prism 的 DownloadsTab 样式）：顶部状态筛选 chips + 圆角任务卡片。
- * 任务详情仍是原来的 AlertDialog（点卡片弹出），全部操作原样保留。
+ * 下载标签（AI Studio 网页版 Prism 样式）：大标题 + 搜索框 + 状态 pill + 类型 chips + 圆角任务卡片。
+ * 搜索与筛选只过滤显示，不改数据。任务卡片与详情对话框原样保留。
  */
 @Composable
 private fun DownloadsTab(
+    viewModel: MainViewModel,
     tasks: List<DownloadTask>,
     allTasks: List<DownloadTask>,
     downloadFilter: String,
     onFilterChange: (String) -> Unit,
+    typeFilter: String,
+    onTypeFilterChange: (String) -> Unit,
+    searchQuery: String,
+    onSearchChange: (String) -> Unit,
     selectedTaskIds: Set<String>,
     onAddClick: () -> Unit,
     onTaskClick: (DownloadTask) -> Unit,
@@ -883,14 +998,74 @@ private fun DownloadsTab(
     onResume: (String) -> Unit
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, top = 12.dp, end = 16.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("下载任务中心", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text(
+                text = "每任务 ${viewModel.maxConnections} 连接 · " +
+                    if (viewModel.speedLimitBps == 0L) "全局不限速" else "全局限速 ${formatSpeed(viewModel.speedLimitBps)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = onSearchChange,
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, top = 8.dp, end = 16.dp),
+            placeholder = { Text("搜索文件名或下载源地址…") },
+            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+            trailingIcon = {
+                if (searchQuery.isNotEmpty()) {
+                    IconButton(onClick = { onSearchChange("") }) {
+                        Icon(Icons.Default.Clear, contentDescription = "清除搜索")
+                    }
+                }
+            },
+            singleLine = true
+        )
         LazyRow(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            items(listOf("all" to "全部", "downloading" to "下载中", "paused" to "已暂停", "completed" to "已完成")) { (id, label) ->
+            items(
+                listOf(
+                    "all" to "全部",
+                    "downloading" to "下载中",
+                    "queued" to "排队",
+                    "paused" to "已暂停",
+                    "completed" to "已完成"
+                )
+            ) { (id, label) ->
                 FilterChip(
                     selected = downloadFilter == id,
                     onClick = { onFilterChange(id) },
+                    label = { Text(label) }
+                )
+            }
+        }
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            items(
+                listOf(
+                    "all" to "全部类型",
+                    "video" to "视频",
+                    "installer" to "安装包",
+                    "apk" to "APK",
+                    "archive" to "压缩包",
+                    "audio" to "音频",
+                    "doc" to "文档",
+                    "torrent" to "种子",
+                    "other" to "其他"
+                )
+            ) { (id, label) ->
+                FilterChip(
+                    selected = typeFilter == id,
+                    onClick = { onTypeFilterChange(id) },
                     label = { Text(label) }
                 )
             }
@@ -916,9 +1091,10 @@ private fun DownloadsTab(
                         )
                         Text("暂无下载任务", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                         Text(
-                            "点击右下角 + 添加 HTTP、磁力或 m3u8 视频链接",
+                            "点击右下角新建下载，添加 HTTP、磁力或 m3u8 链接；支持断点续传",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
                         )
                         Button(onClick = onAddClick) { Text("新建第一个下载") }
                     }
@@ -953,11 +1129,17 @@ private fun DownloadsTab(
 }
 
 /**
- * 队列标签：mdm 没有 Prism 那种多队列/命名队列，只有一张“主下载队列”卡片，
- * 三个滑杆直接接设置里的同名选项；再加一张“定时调度”占位卡片（暂不支持，不编造功能）。
+ * 队列标签（AI Studio 网页版 Prism 样式）：两张策略卡 + 当前排队情况。
+ * 网页版第二张卡是“限制队列”（固定队列容量），mdm 引擎没有队列容量这个设置，
+ * 不编假开关：第二张卡改成 mdm 真实有的“连接与分片上限”。
+ * “自动开始排队任务”开关也没有对应设置：FIFO 按添加顺序自动启动是引擎固定行为，
+ * 写成说明文字，不做假开关。上一版的“定时调度”占位卡已删（由下面真实的排队情况卡代替）。
  */
 @Composable
 private fun QueuesTab(viewModel: MainViewModel) {
+    val tasks by viewModel.tasks.collectAsState()
+    val queuedCount = tasks.count { it.state == DownloadState.QUEUED }
+    val activeCount = tasks.count { it.state == DownloadState.DOWNLOADING }
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -970,9 +1152,14 @@ private fun QueuesTab(viewModel: MainViewModel) {
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("主下载队列", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text("顺序队列（FIFO）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     Text(
-                        "同时开始任务数：${viewModel.maxConcurrentTasks} 个任务",
+                        "先到先得：任务按添加顺序自动启动，超过并行数的在后面排队等待。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        "最大并行下载数：${viewModel.maxConcurrentTasks} 个任务",
                         style = MaterialTheme.typography.bodySmall
                     )
                     Slider(
@@ -980,6 +1167,28 @@ private fun QueuesTab(viewModel: MainViewModel) {
                         onValueChange = { viewModel.updateMaxConcurrentTasks(it.toInt()) },
                         valueRange = 1f..8f,
                         steps = 6
+                    )
+                    Text(
+                        "滑杆改动立即生效，新下载按新值执行",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+        item {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("连接与分片上限", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "mdm 没有固定队列容量的设置，并发强度由下面两项控制。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
                         "每任务连接数：${viewModel.maxConnections}",
@@ -1002,7 +1211,7 @@ private fun QueuesTab(viewModel: MainViewModel) {
                         steps = 11
                     )
                     Text(
-                        "超过数量的任务会排队等待；滑杆改动立即生效，新下载按新值执行",
+                        "连接越多越快，但部分服务器会限制；新下载生效",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1017,12 +1226,23 @@ private fun QueuesTab(viewModel: MainViewModel) {
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("定时调度", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text("当前排队情况", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     Text(
-                        "暂不支持：mdm 目前没有按时间段自动开始/停止的队列调度，需要的话以后再加。",
+                        "排队中 $queuedCount 个任务 / 活跃中 $activeCount 个任务",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        "全局限速：" + if (viewModel.speedLimitBps == 0L) "不限速" else formatSpeed(viewModel.speedLimitBps),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (queuedCount == 0 && activeCount == 0) {
+                        Text(
+                            "当前无排队任务",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
         }
@@ -1030,16 +1250,65 @@ private fun QueuesTab(viewModel: MainViewModel) {
 }
 
 /**
- * 解析标签：磁力直加（走原来的 startMagnetPicker，直接全下，不弹文件选择）、
- * .torrent 文件导入（走原来的 addTorrentFile + 文件选择对话框），
- * HTTP/多行粘贴与 YouTube/剧集页仍走原来的添加对话框（不在这里重写解析逻辑）。
+ * 解析标签（AI Studio 网页版 Prism 样式）：两个子标签——媒体流链接解析 / 磁力与种子解析。
+ * 媒体流输入框的“开始解析”是真干活：和添加对话框走同一份提交逻辑
+ * （单条 YouTube 走 resolveYoutubeLink、ppnix 剧集页走 resolveSeriesPage、
+ * 多行走 addLinks、直链/m3u8 走 addLink），不是只打开对话框。
+ * 平台墙只列本机解析器真正支持的来源，不写 Bilibili/X/TikTok/抖音等解析不了的平台。
+ * item 21 删掉的重复卡片没有加回来。
  */
 @Composable
 private fun GrabberTab(
     onPickTorrentFile: () -> Unit,
-    onSubmitMagnet: (String) -> Unit
+    onSubmitMagnet: (String) -> Unit,
+    onSubmitMediaLink: (String) -> Unit,
+    onOpenAddDialog: () -> Unit
 ) {
-    var magnetInput by remember { mutableStateOf("") }
+    var subTab by remember { mutableIntStateOf(0) }
+    Column(modifier = Modifier.fillMaxSize()) {
+        Text(
+            "链接解析中心",
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(start = 16.dp, top = 12.dp, end = 16.dp)
+        )
+        Text(
+            "粘贴一个视频或磁力链接，快速提取出可下载的文件",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 16.dp, top = 4.dp, end = 16.dp, bottom = 8.dp)
+        )
+        TabRow(selectedTabIndex = subTab) {
+            Tab(selected = subTab == 0, onClick = { subTab = 0 }) {
+                Text("媒体流链接解析", modifier = Modifier.padding(vertical = 12.dp))
+            }
+            Tab(selected = subTab == 1, onClick = { subTab = 1 }) {
+                Text("磁力与种子解析", modifier = Modifier.padding(vertical = 12.dp))
+            }
+        }
+        Box(modifier = Modifier.weight(1f)) {
+            if (subTab == 0) {
+                MediaGrabberContent(
+                    onSubmitMediaLink = onSubmitMediaLink,
+                    onOpenAddDialog = onOpenAddDialog
+                )
+            } else {
+                MagnetGrabberContent(
+                    onPickTorrentFile = onPickTorrentFile,
+                    onSubmitMagnet = onSubmitMagnet
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MediaGrabberContent(
+    onSubmitMediaLink: (String) -> Unit,
+    onOpenAddDialog: () -> Unit
+) {
+    var mediaInput by remember { mutableStateOf("") }
+    val context = LocalContext.current
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1052,28 +1321,22 @@ private fun GrabberTab(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("磁力链接解析 (Magnet)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text("支持的平台", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     Text(
-                        "粘贴 magnet:? 链接直接加入下载；多文件种子直接全下（.torrent 文件才弹列表勾选）。",
+                        "以下为本机解析器实际支持的来源（点一下打开添加对话框，可改文件名和清晰度）。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    OutlinedTextField(
-                        value = magnetInput,
-                        onValueChange = { magnetInput = it },
-                        label = { Text("magnet:?xt=urn:btih:...") },
-                        modifier = Modifier.fillMaxWidth(),
-                        minLines = 3
-                    )
-                    Button(
-                        onClick = {
-                            if (magnetInput.isNotBlank()) {
-                                onSubmitMagnet(magnetInput)
-                                magnetInput = ""
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth().height(48.dp)
-                    ) { Text("解析并添加任务") }
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        PlatformChip("YouTube", Icons.Default.PlayArrow, Color(0xFFFF0000), onOpenAddDialog)
+                        PlatformChip("ppnix 剧集页", Icons.Default.Movie, Color(0xFF38BDF8), onOpenAddDialog)
+                        PlatformChip("HTTP 直链", Icons.Rounded.Link, Color(0xFF22D3EE), onOpenAddDialog)
+                        PlatformChip("m3u8", Icons.Default.Movie, Color(0xFF34D399), onOpenAddDialog)
+                        PlatformChip("磁力", Icons.Default.Share, Color(0xFFA78BFA), onOpenAddDialog)
+                    }
                 }
             }
         }
@@ -1085,37 +1348,266 @@ private fun GrabberTab(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("导入本地 .torrent 文件", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text("粘贴视频链接", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    OutlinedTextField(
+                        value = mediaInput,
+                        onValueChange = { mediaInput = it },
+                        label = { Text("YouTube、直链、m3u8 或剧集页地址") },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 3
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = {
+                                if (mediaInput.isBlank()) {
+                                    Toast.makeText(context, "请先粘贴链接", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    onSubmitMediaLink(mediaInput)
+                                    mediaInput = ""
+                                }
+                            },
+                            modifier = Modifier.weight(1f).height(48.dp)
+                        ) { Text("开始解析") }
+                        OutlinedButton(
+                            onClick = {
+                                val clipboard =
+                                    context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                val pasted = clipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                                if (pasted.isNotBlank()) mediaInput = pasted
+                                else Toast.makeText(context, "剪贴板里没有文字", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.weight(1f).height(48.dp)
+                        ) { Text("粘贴") }
+                    }
                     Text(
-                        "单文件直接下载，多文件会弹列表让您勾选。",
+                        "单条 YouTube 链接会弹出清晰度选择；剧集页自动读出各集；多行粘贴一次加多个任务。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    OutlinedButton(
-                        onClick = onPickTorrentFile,
-                        modifier = Modifier.fillMaxWidth().height(48.dp)
-                    ) { Text("点击选择手机中的 .torrent 文件") }
                 }
+            }
+        }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                StepCard("1", "粘贴链接", "把视频链接粘到上面", Modifier.weight(1f))
+                StepCard("2", "解析提取", "读出可选的清晰度或剧集", Modifier.weight(1f))
+                StepCard("3", "选择并下载", "确认后开始下载", Modifier.weight(1f))
             }
         }
     }
 }
 
+@Composable
+private fun PlatformChip(
+    label: String,
+    icon: ImageVector,
+    iconTint: Color,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        modifier = Modifier.clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(18.dp))
+            Text(label, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun StepCard(number: String, title: String, desc: String, modifier: Modifier = Modifier) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                number,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Text(title, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+            Text(desc, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun MagnetGrabberContent(
+    onPickTorrentFile: () -> Unit,
+    onSubmitMagnet: (String) -> Unit
+) {
+    var magnetInput by remember { mutableStateOf("") }
+    val context = LocalContext.current
+    LazyColumn(
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("粘贴磁力链接", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "粘贴 magnet:? 链接直接加入下载；也可以直接粘 40 位 info-hash，会自动补成磁力链接。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FormatChip("Magnet 链接")
+                        FormatChip(".torrent 种子文件")
+                        FormatChip("info-hash")
+                    }
+                    OutlinedTextField(
+                        value = magnetInput,
+                        onValueChange = { magnetInput = it },
+                        label = { Text("magnet:?xt=urn:btih:... 或 40 位 info-hash") },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 3
+                    )
+                    Button(
+                        onClick = {
+                            if (magnetInput.isBlank()) {
+                                Toast.makeText(context, "请先粘贴磁力链接", Toast.LENGTH_SHORT).show()
+                            } else {
+                                onSubmitMagnet(magnetInput)
+                                magnetInput = ""
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().height(48.dp)
+                    ) { Text("解析并添加任务") }
+                    Text(
+                        "磁力链接直接全下，不弹文件列表；多文件种子用下面的 .torrent 导入才弹列表勾选。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+        item {
+            Box(
+                modifier = Modifier.fillMaxWidth()
+                    .dashedBorder(
+                        color = MaterialTheme.colorScheme.outline,
+                        strokeWidth = 1.5.dp,
+                        cornerRadius = 20.dp
+                    )
+                    .padding(16.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        Icons.Rounded.Download,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(36.dp)
+                    )
+                    Text("上传种子文件", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    OutlinedButton(
+                        onClick = onPickTorrentFile,
+                        modifier = Modifier.fillMaxWidth().height(48.dp)
+                    ) { Text("选择 .torrent 文件") }
+                    Text(
+                        "从手机里选一个 .torrent 文件；单文件直接下载，多文件会弹列表让您勾选。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+        }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                StepCard("1", "添加种子", "粘磁力链接或选文件", Modifier.weight(1f))
+                StepCard("2", "解析文件列表", ".torrent 文件读出列表", Modifier.weight(1f))
+                StepCard("3", "选择文件并开始", "勾选后开始下载", Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun FormatChip(label: String) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+        )
+    }
+}
+
 /**
- * 统计标签：全部数据都从现有任务列表和设置里算，不新增引擎接口。
- * Prism 的 6 色强调色 mdm 主题不支持，不接；主题样式只保留标准/Minimalist。
+ * 统计标签（AI Studio 网页版 Prism 样式）：KPI 卡 + 速度趋势折线 + 类型环形 +
+ * 7 天柱状 + 协议分布 + 下载热力图 + 快捷限速。
+ * 只画真实数据：KPI 来自任务列表与每日累计存储；速度趋势是本页可见期间每 2 秒的
+ * 实时采样；柱状图与热力图读 SharedPreferences 里的每日累计（从本版开始积累，
+ * 一开始全是 0 就如实显示 0）；没有上周期数据，不写“较上一周期”对比；没有 FTP，不列 FTP。
+ * 上一版的“分类流量”文字卡由下面的环形图与协议分布代替（同一份数据）。
  */
 @Composable
 private fun StatsTab(viewModel: MainViewModel, tasks: List<DownloadTask>) {
-    val totalDone = tasks.sumOf { it.downloadedBytes.toLong() }
+    val context = LocalContext.current
+    var statsRange by remember { mutableIntStateOf(7) } // 7 / 30 / 0 = 全部
+    val rangeDays = when (statsRange) {
+        7 -> 7
+        30 -> 30
+        else -> 365
+    }
+    val snapshot = remember(tasks, statsRange) { readDailySnapshot(context, rangeDays) }
+    val countedIds = snapshot.countedIds
     val totalSpeed = tasks.filter { it.state == DownloadState.DOWNLOADING }
         .sumOf { it.speedBytesPerSec.toLong() }
-    val activeCount = tasks.count {
-        it.state == DownloadState.DOWNLOADING || it.state == DownloadState.QUEUED
+    // KPI：每日累计（范围内）+ 当前列表里还没记进每日累计的任务字节/个数，避免重复计算。
+    val uncountedBytes = tasks.filter { it.id !in countedIds }.sumOf { it.downloadedBytes.toLong() }
+    val kpiBytes = snapshot.days.sumOf { it.bytes } + uncountedBytes
+    val kpiCompleted = snapshot.days.sumOf { it.count } +
+        tasks.count { it.state == DownloadState.COMPLETED && it.id !in countedIds }
+    val kpiFiles = snapshot.days.sumOf { it.count } +
+        tasks.count { it.downloadedBytes > 0L && it.id !in countedIds }
+    val heatDays = remember(tasks) { readDailySnapshot(context, 49).days }
+    // 速度趋势：本页可见期间每 2 秒采一次总速度，保留最近 60 个点（约 2 分钟）。
+    val speedSamples = remember { mutableStateListOf<Long>() }
+    val currentTasks by rememberUpdatedState(tasks)
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(2000)
+            val total = currentTasks.filter { it.state == DownloadState.DOWNLOADING }
+                .sumOf { it.speedBytesPerSec.toLong() }
+            speedSamples.add(total)
+            if (speedSamples.size > 60) speedSamples.removeAt(0)
+        }
     }
-    val doneCount = tasks.count { it.state == DownloadState.COMPLETED }
-    val pausedCount = tasks.count { it.state == DownloadState.PAUSED }
-    val failedCount = tasks.count { it.state == DownloadState.FAILED }
+    val barDays = if (statsRange == 0) snapshot.days.takeLast(30) else snapshot.days
+    val barTitle = when (statsRange) {
+        7 -> "7 天下载趋势"
+        30 -> "30 天下载趋势"
+        else -> "下载趋势（最近 30 天）"
+    }
     val speedOptions = listOf(
         0L to "不限速",
         512L * 1024 to "512 KB/s",
@@ -1127,62 +1619,64 @@ private fun StatsTab(viewModel: MainViewModel, tasks: List<DownloadTask>) {
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("累计传输量", style = MaterialTheme.typography.labelMedium)
-                    Text(
-                        text = formatSize(totalDone),
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Text(
-                        text = "当前总速度 ${formatSpeed(totalSpeed)} · 进行中 $activeCount · 已完成 $doneCount · 已暂停 $pausedCount · 失败 $failedCount",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+            Text("下载统计", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text(
+                "实时了解你的下载表现与文件构成",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(7 to "7天", 30 to "30天", 0 to "全部").forEach { (days, label) ->
+                    FilterChip(
+                        selected = statsRange == days,
+                        onClick = { statsRange = days },
+                        label = { Text(label) }
                     )
                 }
             }
         }
         item {
-            Text("分类流量", style = MaterialTheme.typography.titleSmall)
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(
-                        DownloadKind.HTTP to "HTTP",
-                        DownloadKind.TORRENT_MAGNET to "磁力链接",
-                        DownloadKind.TORRENT_FILE to "Torrent 文件",
-                        DownloadKind.HLS to "HLS 视频",
-                        DownloadKind.YOUTUBE to "YouTube"
-                    ).forEach { (kind, label) ->
-                        val kindTasks = tasks.filter { it.kind == kind }
-                        val bytes = kindTasks.sumOf { it.downloadedBytes.toLong() }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(label, style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                "${kindTasks.size} 个任务 · ${formatSize(bytes)}",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+                    KpiCard("累计下载量", formatSize(kpiBytes), "所选时间范围内", Modifier.weight(1f))
+                    KpiCard("已完成任务", "$kpiCompleted 个", "所选时间范围内", Modifier.weight(1f))
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+                    KpiCard("当前总速度", formatSpeed(totalSpeed), "实时", Modifier.weight(1f))
+                    KpiCard("累计下载文件", "$kpiFiles 个", "所选时间范围内", Modifier.weight(1f))
                 }
             }
         }
         item {
-            Text("全局速度上限", style = MaterialTheme.typography.titleSmall)
+            StatsCard(title = "下载速度趋势", caption = "最近 2 分钟 · 每 2 秒采样") {
+                SpeedTrendChart(samples = speedSamples.toList())
+            }
+        }
+        item {
+            StatsCard(title = "文件类型分布", caption = "按当前任务列表统计") {
+                TypeDonutChart(tasks = tasks)
+            }
+        }
+        item {
+            StatsCard(title = barTitle, caption = "数据从本版开始积累") {
+                DailyBarChart(days = barDays)
+            }
+        }
+        item {
+            StatsCard(title = "协议分布", caption = "按当前任务列表统计") {
+                ProtocolDistribution(tasks = tasks)
+            }
+        }
+        item {
+            StatsCard(title = "下载热力图", caption = "近 7 周下载活跃度 · 数据从本版开始积累") {
+                HeatmapGrid(days = heatDays)
+            }
+        }
+        item {
+            Text("快捷限速", style = MaterialTheme.typography.titleSmall)
+            Text("全局速度上限", style = MaterialTheme.typography.bodySmall)
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
                 items(speedOptions) { (bps, label) ->
                     FilterChip(
@@ -1192,9 +1686,7 @@ private fun StatsTab(viewModel: MainViewModel, tasks: List<DownloadTask>) {
                     )
                 }
             }
-        }
-        item {
-            Text("上传限速（磁力做种）", style = MaterialTheme.typography.titleSmall)
+            Text("上传限速（磁力做种）", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 8.dp))
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
                 items(speedOptions) { (bps, label) ->
                     FilterChip(
@@ -1205,25 +1697,309 @@ private fun StatsTab(viewModel: MainViewModel, tasks: List<DownloadTask>) {
                 }
             }
         }
-        item {
-            Text("外观主题", style = MaterialTheme.typography.titleSmall)
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
-                items(listOf("default" to "标准", "minimalist" to "Minimalist")) { (style, label) ->
-                    FilterChip(
-                        selected = viewModel.themeStyle == style,
-                        onClick = { viewModel.updateThemeStyle(style) },
-                        label = { Text(label) }
+    }
+}
+
+@Composable
+private fun KpiCard(label: String, value: String, caption: String, modifier: Modifier = Modifier) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        modifier = modifier
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                value,
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(caption, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun StatsCard(title: String, caption: String, content: @Composable ColumnScope.() -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            Text(caption, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            content()
+        }
+    }
+}
+
+@Composable
+private fun SpeedTrendChart(samples: List<Long>) {
+    if (samples.none { it > 0L }) {
+        Box(
+            modifier = Modifier.fillMaxWidth().height(160.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                "暂无数据（当前没有进行中的下载）",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        return
+    }
+    val max = samples.maxOrNull() ?: 0L
+    val lineColor = Color(0xFF38BDF8)
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            "最高 ${formatSpeed(max)}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Canvas(modifier = Modifier.fillMaxWidth().height(140.dp)) {
+            val maxV = max.coerceAtLeast(1L).toFloat()
+            val w = size.width
+            val h = size.height
+            val stepX = if (samples.size > 1) w / (samples.size - 1) else w
+            val path = Path()
+            samples.forEachIndexed { i, v ->
+                val x = i * stepX
+                val y = h - (v.toFloat() / maxV) * (h * 0.8f) - h * 0.05f
+                if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            }
+            val fillPath = Path().apply {
+                addPath(path)
+                lineTo(w, h)
+                lineTo(0f, h)
+                close()
+            }
+            drawPath(
+                fillPath,
+                Brush.verticalGradient(listOf(lineColor.copy(alpha = 0.25f), Color.Transparent))
+            )
+            drawPath(path, lineColor, style = Stroke(width = 2.dp.toPx()))
+        }
+    }
+}
+
+@Composable
+private fun TypeDonutChart(tasks: List<DownloadTask>) {
+    val groups = remember(tasks) {
+        tasks.groupBy { taskTypeCategory(it) }
+            .mapValues { it.value.size }
+            .entries.sortedByDescending { it.value }
+    }
+    val total = groups.sumOf { it.value }
+    if (total == 0) {
+        Box(modifier = Modifier.fillMaxWidth().height(160.dp), contentAlignment = Alignment.Center) {
+            Text("暂无数据", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        return
+    }
+    val colors = listOf(
+        Color(0xFF38BDF8), Color(0xFF22D3EE), Color(0xFF34D399), Color(0xFFFBBF24),
+        Color(0xFFA78BFA), Color(0xFFF472B6), Color(0xFFFB923C), Color(0xFF94A3B8),
+        Color(0xFF2DD4BF)
+    )
+    val labels = mapOf(
+        "video" to "视频", "installer" to "安装包", "apk" to "APK", "archive" to "压缩包",
+        "audio" to "音频", "doc" to "文档", "torrent" to "种子", "other" to "其他"
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        Box(modifier = Modifier.size(140.dp), contentAlignment = Alignment.Center) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val strokePx = 26.dp.toPx()
+                var startAngle = -90f
+                groups.forEachIndexed { i, entry ->
+                    val sweep = entry.value.toFloat() / total * 360f
+                    drawArc(
+                        color = colors[i % colors.size],
+                        startAngle = startAngle,
+                        sweepAngle = sweep,
+                        useCenter = false,
+                        topLeft = Offset(strokePx / 2, strokePx / 2),
+                        size = Size(size.width - strokePx, size.height - strokePx),
+                        style = Stroke(width = strokePx)
                     )
+                    startAngle += sweep
                 }
             }
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("$total", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text("个任务", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
+            groups.forEachIndexed { i, entry ->
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(
+                        modifier = Modifier.size(10.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(colors[i % colors.size])
+                    )
+                    Text(
+                        labels[entry.key] ?: entry.key,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text("${entry.value} 个", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DailyBarChart(days: List<DailyStat>) {
+    val max = days.maxOfOrNull { it.bytes } ?: 0L
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Canvas(modifier = Modifier.fillMaxWidth().height(140.dp)) {
+            if (days.isNotEmpty()) {
+                val slotW = size.width / days.size
+                val barW = slotW * 0.55f
+                val radius = CornerRadius(4.dp.toPx())
+                days.forEachIndexed { i, day ->
+                    val h = if (max > 0L) (day.bytes.toFloat() / max) * size.height * 0.9f else 0f
+                    val x = slotW * i + (slotW - barW) / 2
+                    if (h > 0f) {
+                        drawRoundRect(
+                            color = Color(0xFF38BDF8),
+                            topLeft = Offset(x, size.height - h),
+                            size = Size(barW, h),
+                            cornerRadius = radius
+                        )
+                    }
+                }
+            }
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(days.firstOrNull()?.date?.substring(5).orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(days.getOrNull(days.size / 2)?.date?.substring(5).orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(days.lastOrNull()?.date?.substring(5).orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (max == 0L) {
+            Text("暂无下载记录", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
             Text(
-                "Minimalist 使用深灰纯色界面、青绿色图标区和暖黄进度线。",
+                "最高 ${formatSize(max)}",
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 8.dp)
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
     }
+}
+
+@Composable
+private fun ProtocolDistribution(tasks: List<DownloadTask>) {
+    val totalBytes = tasks.sumOf { it.downloadedBytes.toLong() }
+    val rows = listOf(
+        "HTTP/HTTPS" to tasks.filter { it.kind == DownloadKind.HTTP },
+        "磁力链接" to tasks.filter { it.kind == DownloadKind.TORRENT_MAGNET },
+        "Torrent 文件" to tasks.filter { it.kind == DownloadKind.TORRENT_FILE },
+        "HLS" to tasks.filter { it.kind == DownloadKind.HLS },
+        "YouTube" to tasks.filter { it.kind == DownloadKind.YOUTUBE }
+    )
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        rows.forEach { (label, group) ->
+            val bytes = group.sumOf { it.downloadedBytes.toLong() }
+            val fraction = if (totalBytes > 0L) bytes.toFloat() / totalBytes else 0f
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(label, style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        "${group.size} 个任务 · ${formatSize(bytes)}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Box(
+                    modifier = Modifier.fillMaxWidth().height(8.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                ) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth(fraction.coerceIn(0f, 1f)).height(8.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color(0xFF38BDF8))
+                    )
+                }
+            }
+        }
+        if (totalBytes == 0L) {
+            Text("暂无数据", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun HeatmapGrid(days: List<DailyStat>) {
+    val max = days.maxOfOrNull { it.bytes } ?: 0L
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        for (week in 0 until 7) {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                for (day in 0 until 7) {
+                    val stat = days.getOrNull(week * 7 + day)
+                    val ratio = if (max > 0L && stat != null) stat.bytes.toFloat() / max else 0f
+                    val color = when {
+                        ratio <= 0f -> Color(0xFF1D2A40)
+                        ratio < 0.34f -> Color(0xFF0E7490)
+                        ratio < 0.67f -> Color(0xFF0284C7)
+                        else -> Color(0xFF38BDF8)
+                    }
+                    Box(
+                        modifier = Modifier.size(18.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(color)
+                    )
+                }
+            }
+        }
+        if (max == 0L) {
+            Text(
+                "暂无下载记录",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+/** 每日累计：某天完成下载的总字节数与完成任务数（从本版开始积累）。 */
+private data class DailyStat(val date: String, val bytes: Long, val count: Int)
+
+private data class DailyStatsSnapshot(val days: List<DailyStat>, val countedIds: Set<String>)
+
+private fun dayKey(millis: Long): String =
+    SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(millis))
+
+private fun lastDayKeys(n: Int): List<String> {
+    val out = ArrayList<String>(n)
+    val cal = Calendar.getInstance()
+    for (i in n - 1 downTo 0) {
+        cal.timeInMillis = System.currentTimeMillis()
+        cal.add(Calendar.DAY_OF_YEAR, -i)
+        out.add(dayKey(cal.timeInMillis))
+    }
+    return out
+}
+
+private fun readDailySnapshot(context: Context, days: Int): DailyStatsSnapshot {
+    val prefs = context.getSharedPreferences("mdm_daily_stats", Context.MODE_PRIVATE)
+    val counted = prefs.getStringSet("counted_ids", emptySet())?.toSet() ?: emptySet()
+    val list = lastDayKeys(days).map { date ->
+        DailyStat(date, prefs.getLong("bytes_$date", 0L), prefs.getInt("count_$date", 0))
+    }
+    return DailyStatsSnapshot(list, counted)
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -1693,9 +2469,10 @@ private fun AddLinkDialog(
     var fileName by remember { mutableStateOf("") }
     var selectedHeight by remember { mutableStateOf<Int?>(null) }
     var selectedAudio by remember { mutableStateOf<Int?>(null) }
+    var linkTab by remember { mutableIntStateOf(0) }
     val lineCount = text.lines().map { it.trim() }.count { it.isNotEmpty() }
-    val isMultiLine = lineCount > 1
-    val isYoutube = lineCount == 1 && isYouTubePageLink(text)
+    val isMultiLine = linkTab == 1
+    val isYoutube = linkTab == 0 && lineCount == 1 && isYouTubePageLink(text)
     val heights = listOf(360, 480, 720, 1080, 1440, 2160)
     val audioBitrates = YoutubeMediaResolver.audioBitrateChoices
     AlertDialog(
@@ -1703,19 +2480,28 @@ private fun AddLinkDialog(
         title = { Text("新建下载任务") },
         text = {
             Column(modifier = Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState())) {
+                TabRow(selectedTabIndex = linkTab) {
+                    Tab(selected = linkTab == 0, onClick = { linkTab = 0 }) {
+                        Text("单个链接", modifier = Modifier.padding(vertical = 10.dp))
+                    }
+                    Tab(selected = linkTab == 1, onClick = { linkTab = 1 }) {
+                        Text("批量链接", modifier = Modifier.padding(vertical = 10.dp))
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
                 OutlinedTextField(
                     value = text,
-                    onValueChange = {
-                        text = it
-                    },
+                    onValueChange = { text = it },
                     label = {
                         Text(
-                            if (youtubeEnabled) "输入链接，可多行粘贴（每行一个）：YouTube、直链、magnet:?、.m3u8"
-                            else "输入链接，可多行粘贴（每行一个）：直链、magnet:?、.m3u8"
+                            if (linkTab == 1) "每行一个链接，可多行粘贴"
+                            else if (youtubeEnabled) "输入链接：YouTube、直链、magnet:?、.m3u8"
+                            else "输入链接：直链、magnet:?、.m3u8"
                         )
                     },
-                    singleLine = false,
-                    maxLines = 8,
+                    singleLine = linkTab == 0,
+                    maxLines = if (linkTab == 1) 8 else 1,
+                    minLines = if (linkTab == 1) 4 else 1,
                     modifier = Modifier.fillMaxWidth()
                 )
                 if (isMultiLine) {
@@ -2387,3 +3173,57 @@ private fun SettingsDialog(
         }
     )
 }
+
+/**
+ * 任务类型分类（下载页类型筛选与统计环形图共用）：
+ * 视频（HLS/YouTube/视频扩展名）、安装包（exe/msi/dmg/pkg 等）、APK、
+ * 压缩包、音频、文档、种子（磁力/.torrent）、其他。
+ */
+private fun taskTypeCategory(task: DownloadTask): String {
+    val titleName = task.title.substringAfterLast('/').substringAfterLast('\\')
+    val sourceName = task.sourceUrl.substringBefore('?').substringBefore('#')
+        .substringAfterLast('/').substringAfterLast('\\')
+    val extension = titleName.substringAfterLast('.', "").lowercase()
+        .ifBlank { sourceName.substringAfterLast('.', "").lowercase() }
+    return when {
+        task.kind == DownloadKind.TORRENT_MAGNET || extension == "torrent" -> "torrent"
+        task.kind == DownloadKind.HLS || task.kind == DownloadKind.YOUTUBE ||
+            extension in VIDEO_EXTENSIONS -> "video"
+        extension in setOf("apk", "aab", "apks", "xapk") -> "apk"
+        extension in setOf("exe", "msi", "dmg", "pkg", "deb", "rpm") -> "installer"
+        extension in ARCHIVE_EXTENSIONS -> "archive"
+        extension in AUDIO_EXTENSIONS -> "audio"
+        extension in setOf(
+            "pdf", "doc", "docx", "txt", "epub", "mobi", "xls", "xlsx",
+            "ppt", "pptx", "csv", "md"
+        ) -> "doc"
+        else -> "other"
+    }
+}
+
+/**
+ * 裸 info-hash（40 位十六进制或 32 位 base32）补成 magnet:? 链接，
+ * 让解析页声称的 info-hash 支持真实可用；不是哈希的原样返回。
+ */
+private fun normalizeMagnetHash(line: String): String {
+    val value = line.trim()
+    return when {
+        value.matches(Regex("[0-9a-fA-F]{40}")) -> "magnet:?xt=urn:btih:$value"
+        value.matches(Regex("[A-Z2-7]{32}")) -> "magnet:?xt=urn:btih:$value"
+        else -> value
+    }
+}
+
+/** 虚线边框（解析页 .torrent 上传区用，Compose 的 BorderStroke 没有虚线）。 */
+private fun Modifier.dashedBorder(color: Color, strokeWidth: Dp, cornerRadius: Dp): Modifier =
+    this.drawBehind {
+        val stroke = Stroke(
+            width = strokeWidth.toPx(),
+            pathEffect = PathEffect.dashPathEffect(floatArrayOf(14f, 10f), 0f)
+        )
+        drawRoundRect(
+            color = color,
+            style = stroke,
+            cornerRadius = CornerRadius(cornerRadius.toPx())
+        )
+    }
