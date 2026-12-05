@@ -419,6 +419,14 @@ private fun hasAudioFormat(format: YoutubeMediaFormat): Boolean =
 private fun codecShort(codec: String?): String =
     codec?.substringBefore(".")?.uppercase()?.takeIf { it.isNotBlank() && it != "NONE" } ?: "—"
 
+/** 本文件私有的大小格式化：MainScreen 里已有同签名的私有版本，复用包内可见的会冲突。 */
+private fun formatSize(bytes: Long): String = when {
+    bytes >= 1024L * 1024 * 1024 -> String.format("%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+    bytes >= 1024L * 1024 -> String.format("%.1f MB", bytes / (1024.0 * 1024.0))
+    bytes >= 1024 -> String.format("%.1f KB", bytes / 1024.0)
+    else -> "$bytes B"
+}
+
 private fun formatLine(format: YoutubeMediaFormat): String {
     val parts = mutableListOf<String>()
     format.height?.let { parts += "${it}P" }
