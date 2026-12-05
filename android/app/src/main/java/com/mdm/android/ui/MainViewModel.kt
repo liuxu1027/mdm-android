@@ -65,7 +65,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         application.getSharedPreferences("mdm_settings", Context.MODE_PRIVATE)
 
     var themeStyle by mutableStateOf(
-        prefs.getString("theme_style", "default")?.takeIf { it == "minimalist" } ?: "default"
+        prefs.getString("theme_style", "default")?.takeIf { it == "minimalist" || it == "light" } ?: "default"
     )
         private set
 
@@ -212,7 +212,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private set
 
     fun updateThemeStyle(value: String) {
-        val style = if (value == "minimalist") "minimalist" else "default"
+        val style = when (value) {
+            "minimalist" -> "minimalist"
+            "light" -> "light"
+            else -> "default"
+        }
         themeStyle = style
         prefs.edit().putString("theme_style", style).apply()
     }

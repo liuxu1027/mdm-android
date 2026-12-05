@@ -131,7 +131,8 @@ private val PrismDarkColors = darkColorScheme(
 
 @Composable
 fun MainScreen(viewModel: MainViewModel) {
-    if (viewModel.themeStyle == "minimalist") {
+    if (viewModel.themeStyle == "minimalist" || viewModel.themeStyle == "light") {
+        // Minimalist 走全局 MdmTheme 的深灰配色；浅色走全局默认的浅色 Material 配色。
         MainScreenContent(viewModel)
     } else {
         // 深色方案只包 MainScreen 这一屏（局部 MaterialTheme），
@@ -434,11 +435,15 @@ private fun MainScreenContent(viewModel: MainViewModel) {
                         )
                         IconButton(onClick = {
                             viewModel.updateThemeStyle(
-                                if (viewModel.themeStyle == "minimalist") "default" else "minimalist"
+                                when (viewModel.themeStyle) {
+                                    "default" -> "light"
+                                    "light" -> "minimalist"
+                                    else -> "default"
+                                }
                             )
                         }) {
                             Icon(
-                                if (viewModel.themeStyle == "minimalist") Icons.Rounded.LightMode
+                                if (viewModel.themeStyle == "default") Icons.Rounded.LightMode
                                 else Icons.Rounded.DarkMode,
                                 contentDescription = "切换主题"
                             )
@@ -1321,7 +1326,6 @@ private fun MediaGrabberContent(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         PlatformChip("YouTube", Icons.Default.PlayArrow, Color(0xFFFF0000), onOpenAddDialog)
-                        PlatformChip("ppnix 剧集页", Icons.Default.Movie, Color(0xFF38BDF8), onOpenAddDialog)
                         PlatformChip("HTTP 直链", Icons.Rounded.Link, Color(0xFF22D3EE), onOpenAddDialog)
                         PlatformChip("m3u8", Icons.Default.Movie, Color(0xFF34D399), onOpenAddDialog)
                         PlatformChip("磁力", Icons.Default.Share, Color(0xFFA78BFA), onOpenAddDialog)
@@ -2812,6 +2816,11 @@ private fun SettingsDialog(
                             selected = themeStyle == "default",
                             onClick = { onThemeStyleChange("default") },
                             label = { Text("标准") }
+                        )
+                        FilterChip(
+                            selected = themeStyle == "light",
+                            onClick = { onThemeStyleChange("light") },
+                            label = { Text("浅色") }
                         )
                         FilterChip(
                             selected = themeStyle == "minimalist",
