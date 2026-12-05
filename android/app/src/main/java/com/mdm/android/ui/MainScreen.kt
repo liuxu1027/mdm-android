@@ -620,32 +620,22 @@ private fun MainScreenContent(viewModel: MainViewModel) {
         SettingsDialog(
             youtubeEnabled = YoutubeRuntime.youtubeEnabled,
             themeStyle = viewModel.themeStyle,
-            maxConnections = viewModel.maxConnections,
-            speedLimitBps = viewModel.speedLimitBps,
-            uploadLimitBps = viewModel.uploadLimitBps,
             retryEnabled = viewModel.retryEnabled,
             retryMaxAttempts = viewModel.retryMaxAttempts,
             retryDelaySecs = viewModel.retryDelaySecs,
             retryAlways = viewModel.retryAlways,
             removeAds = viewModel.removeAds,
-            hlsParallelSegments = viewModel.hlsParallelSegments,
-            maxConcurrentTasks = viewModel.maxConcurrentTasks,
             ytDlpUpdateStatus = viewModel.ytDlpUpdateStatus,
             checkingYtDlpUpdate = viewModel.checkingYtDlpUpdate,
             downloadDir = viewModel.downloadDir,
             downloadLocation = viewModel.downloadLocation,
             hasAllFilesAccess = DownloadForegroundService.hasAllFilesAccess(context),
             onThemeStyleChange = { viewModel.updateThemeStyle(it) },
-            onConnectionsChange = { viewModel.updateMaxConnections(it) },
-            onSpeedLimitChange = { viewModel.updateSpeedLimitBps(it) },
-            onUploadLimitChange = { viewModel.updateUploadLimitBps(it) },
             onRetryEnabledChange = { viewModel.updateRetryEnabled(it) },
             onRetryMaxAttemptsChange = { viewModel.updateRetryMaxAttempts(it) },
             onRetryDelaySecsChange = { viewModel.updateRetryDelaySecs(it) },
             onRetryAlwaysChange = { viewModel.updateRetryAlways(it) },
             onRemoveAdsChange = { viewModel.updateRemoveAds(it) },
-            onHlsParallelSegmentsChange = { viewModel.updateHlsParallelSegments(it) },
-            onMaxConcurrentTasksChange = { viewModel.updateMaxConcurrentTasks(it) },
             onDownloadLocationChange = { viewModel.updateDownloadLocation(it) },
             onOpenAllFilesAccess = openAllFilesAccess,
             onCheckYtDlpUpdates = { viewModel.checkYtDlpUpdates() },
@@ -1611,8 +1601,10 @@ private fun StatsTab(viewModel: MainViewModel, tasks: List<DownloadTask>) {
     val speedOptions = listOf(
         0L to "不限速",
         512L * 1024 to "512 KB/s",
+        1L * 1024 * 1024 to "1 MB/s",
         2L * 1024 * 1024 to "2 MB/s",
-        5L * 1024 * 1024 to "5 MB/s"
+        5L * 1024 * 1024 to "5 MB/s",
+        10L * 1024 * 1024 to "10 MB/s"
     )
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
@@ -2731,32 +2723,22 @@ private fun formatDuration(seconds: Long): String {
 private fun SettingsDialog(
     youtubeEnabled: Boolean,
     themeStyle: String,
-    maxConnections: Int,
-    speedLimitBps: Long,
-    uploadLimitBps: Long,
     retryEnabled: Boolean,
     retryMaxAttempts: Int,
     retryDelaySecs: Int,
     retryAlways: Boolean,
     removeAds: Boolean,
-    hlsParallelSegments: Int,
-    maxConcurrentTasks: Int,
     ytDlpUpdateStatus: String?,
     checkingYtDlpUpdate: Boolean,
     downloadDir: String,
     downloadLocation: String,
     hasAllFilesAccess: Boolean,
     onThemeStyleChange: (String) -> Unit,
-    onConnectionsChange: (Int) -> Unit,
-    onSpeedLimitChange: (Long) -> Unit,
-    onUploadLimitChange: (Long) -> Unit,
     onRetryEnabledChange: (Boolean) -> Unit,
     onRetryMaxAttemptsChange: (Int) -> Unit,
     onRetryDelaySecsChange: (Int) -> Unit,
     onRetryAlwaysChange: (Boolean) -> Unit,
     onRemoveAdsChange: (Boolean) -> Unit,
-    onHlsParallelSegmentsChange: (Int) -> Unit,
-    onMaxConcurrentTasksChange: (Int) -> Unit,
     onDownloadLocationChange: (String) -> Unit,
     onOpenAllFilesAccess: () -> Unit,
     onCheckYtDlpUpdates: () -> Unit,
@@ -2813,14 +2795,6 @@ private fun SettingsDialog(
             }
         }
     }
-    val speedOptions = listOf(
-        0L to "不限速",
-        512L * 1024 to "500 KB/s",
-        1024L * 1024 to "1 MB/s",
-        5L * 1024 * 1024 to "5 MB/s",
-        10L * 1024 * 1024 to "10 MB/s"
-    )
-    val concurrentTaskOptions = listOf(1, 2, 3, 4, 5, 8)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("设置") },
@@ -2902,73 +2876,6 @@ private fun SettingsDialog(
                     Text("切换后重启应用生效", style = MaterialTheme.typography.bodySmall)
                 }
                 Column {
-                    Text(
-                        "每任务连接数：$maxConnections",
-                        style = MaterialTheme.typography.titleSmall
-                    )
-                    Slider(
-                        value = maxConnections.toFloat(),
-                        onValueChange = { onConnectionsChange(it.toInt()) },
-                        valueRange = 1f..16f,
-                        steps = 14
-                    )
-                    Text(
-                        "连接越多越快，但部分服务器会限制；新下载生效",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                }
-                Column {
-                    Text(
-                        "同时开始任务数：$maxConcurrentTasks",
-                        style = MaterialTheme.typography.titleSmall
-                    )
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        concurrentTaskOptions.forEach { count ->
-                            FilterChip(
-                                selected = maxConcurrentTasks == count,
-                                onClick = { onMaxConcurrentTasksChange(count) },
-                                label = { Text(count.toString()) }
-                            )
-                        }
-                    }
-                    Text("超过数量的任务会排队等待", style = MaterialTheme.typography.bodySmall)
-                }
-                Column {
-                    Text("全局限速", style = MaterialTheme.typography.titleSmall)
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        speedOptions.forEach { (bps, label) ->
-                            FilterChip(
-                                selected = speedLimitBps == bps,
-                                onClick = { onSpeedLimitChange(bps) },
-                                label = { Text(label) }
-                            )
-                        }
-                    }
-                }
-                Column {
-                    Text("上传限速（磁力做种）", style = MaterialTheme.typography.titleSmall)
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        speedOptions.forEach { (bps, label) ->
-                            FilterChip(
-                                selected = uploadLimitBps == bps,
-                                onClick = { onUploadLimitChange(bps) },
-                                label = { Text(label) }
-                            )
-                        }
-                    }
-                }
-                Column {
                     Text("重试设置（m3u8 视频）", style = MaterialTheme.typography.titleSmall)
                     Spacer(modifier = Modifier.height(8.dp))
                     Row(
@@ -3036,21 +2943,6 @@ private fun SettingsDialog(
                         }
                         Switch(checked = removeAds, onCheckedChange = onRemoveAdsChange)
                     }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        "m3u8 同时下载的分片数：$hlsParallelSegments",
-                        style = MaterialTheme.typography.titleSmall
-                    )
-                    Slider(
-                        value = hlsParallelSegments.toFloat(),
-                        onValueChange = { onHlsParallelSegmentsChange(it.toInt()) },
-                        valueRange = 4f..16f,
-                        steps = 11
-                    )
-                    Text(
-                        "分片越多越快，但部分网关会限速；新下载生效",
-                        style = MaterialTheme.typography.bodySmall
-                    )
                 }
                 if (youtubeEnabled) {
                     Column {
