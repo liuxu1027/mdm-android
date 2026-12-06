@@ -95,7 +95,8 @@ class DownloadForegroundService : Service(), ProgressListener {
                 val url = intent.getStringExtra(EXTRA_URL)
                 if (!url.isNullOrBlank()) {
                     val filename = intent.getStringExtra(EXTRA_FILENAME)
-                    runCatching { engine?.addHttpDownload(url, filename, 0u) }
+                    val referer = intent.getStringExtra(EXTRA_REFERER)
+                    runCatching { engine?.addHttpDownload(url, filename, 0u, referer) }
                         .getOrNull()?.let(::noteTaskCreated)
                 }
             }
@@ -125,7 +126,8 @@ class DownloadForegroundService : Service(), ProgressListener {
                 val url = intent.getStringExtra(EXTRA_URL)
                 if (!url.isNullOrBlank()) {
                     val filename = intent.getStringExtra(EXTRA_FILENAME)
-                    runCatching { engine?.addHlsDownload(url, filename) }
+                    val referer = intent.getStringExtra(EXTRA_REFERER)
+                    runCatching { engine?.addHlsDownload(url, filename, referer) }
                         .getOrNull()?.let(::noteTaskCreated)
                 }
             }
@@ -382,6 +384,7 @@ class DownloadForegroundService : Service(), ProgressListener {
         const val ACTION_EXIT = "com.mdm.android.EXIT"
         const val EXTRA_URL = "extra_url"
         const val EXTRA_FILENAME = "extra_filename"
+        const val EXTRA_REFERER = "extra_referer"
         const val EXTRA_TASK_ID = "extra_task_id"
         const val EXTRA_TASK_PATH = "extra_task_path"
         const val EXTRA_DELETE_FILES = "extra_delete_files"

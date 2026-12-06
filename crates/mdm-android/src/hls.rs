@@ -51,15 +51,18 @@ fn is_cancelled(cancel: &Arc<AtomicBool>) -> bool {
 
 /// 请求带重试：IPFS 这类网关偶尔会中途断开，一个分片失败就整个任务失败；
 /// 每个请求最多试 5 次，失败后等 1 秒、2 秒、4 秒、8 秒再试。
+/// 返回（响应字节，最终地址）：最终地址是跟随重定向后的，调用方拿它当拼
+/// 分片/密钥地址的 base。`referer` 有就当 Referer 发出去。
 async fn fetch_bytes(
     client: &reqwest::Client,
     url: &str,
     range: Option<(u64, u64)>,
-) -> Result<Vec<u8>, String> {
+    referer: Option<&str>,
+) -> Result<(Vec<u8>, url::Url), String> {
     let mut last_err = String::new();
     for attempt in 1..=5 {
-        match fetch_bytes_once(client, url, range).await {
-            Ok(b) => return Ok(b),
+        match fetch_bytes_once(client, url, range, referer).await {
+            Ok((b, final_url)) => return Ok((b, final_url)),
             Err(e) => {
                 last_err = e;
                 // 过期错误也不再立刻返回：分片 403 常是 CDN 对并行突发请求的临时限流，
@@ -80,8 +83,15 @@ async fn fetch_bytes_once(
     client: &reqwest::Client,
     url: &str,
     range: Option<(u64, u64)>,
-) -> Result<Vec<u8>, String> {
+    referer: Option<&str>,
+) -> Result<(Vec<u8>, url::Url), String> {
     let mut req = client.get(url);
+    // 有些站对不带 Referer 的请求直接回 403（比如 xgplay1 的 svip 前端；
+    // Ghost 这种默认不带对头的客户端在这条地址上就是 403，1DM 带对头能下）。
+    // Referer 由调用方给：分片/密钥用媒体播放列表地址，播放列表用页面地址或自身 origin。
+    if let Some(r) = referer {
+        req = req.header("Referer", r);
+    }
     if let Some((start, end)) = range {
         req = req.header("Range", format!("bytes={start}-{end}"));
     }
@@ -101,10 +111,25 @@ async fn fetch_bytes_once(
     if !status.is_success() {
         return Err(format!("请求失败 {url}: HTTP {status}"));
     }
+    // 最终地址（跟随重定向后）：调用方拿它当拼分片/密钥地址的 base。
+    // 播放列表地址本身会重定向（svip.xgplay1.com → xgplay1.dibgrt.com），
+    // 分片地址必须按最终地址拼，按原地址拼会去请求那个只做跳转的前端，拿 403。
+    let final_url = resp.url().clone();
     resp.bytes()
         .await
-        .map(|b| b.to_vec())
+        .map(|b| (b.to_vec(), final_url))
         .map_err(|e| format!("读取响应失败 {url}: {e}"))
+}
+
+/// 一个 URL 的 origin（scheme + host [+ port]），做播放列表请求的 Referer 默认值。
+/// 直接粘贴的 m3u8 没有来源页，用自身的 origin 当 Referer。
+fn origin_of(url: &url::Url) -> Option<String> {
+    let origin = url.origin().ascii_serialization();
+    if origin == "null" || origin.is_empty() {
+        None
+    } else {
+        Some(origin)
+    }
 }
 
 fn resolve(base: &url::Url, rel: &str) -> Result<url::Url, String> {
@@ -292,6 +317,10 @@ impl PtsAdFilter {
 /// 插进去的广告，跳过不下（实测：两次拉取除了 5 个广告分片外完全一样，
 /// 广告位置每次都变；两次一致或差异太多时不过滤，全部下载）。
 /// `parallel_segments` 是同时下载的分片数（设置里可改，默认 8）。
+/// `referer` 是播放列表请求的 Referer（浏览器抓到的给页面地址；直接粘贴的
+/// 给 None，里面用播放列表自身的 origin 代替）。分片/密钥请求的 Referer
+/// 固定用媒体播放列表地址。User-Agent 由调用方建 client 时设好
+/// （mdm_engine::agent::automatic()，浏览器风格）。
 pub async fn download_hls(
     client: &reqwest::Client,
     playlist_url: &str,
@@ -300,16 +329,22 @@ pub async fn download_hls(
     mut on_progress: impl FnMut(u64, u64, u64, u32, u32),
     remove_ads: bool,
     parallel_segments: usize,
+    referer: Option<String>,
 ) -> Result<(), String> {
     let base = url::Url::parse(playlist_url)
         .map_err(|_| format!("无效的播放列表地址: {playlist_url}"))?;
 
+    // 播放列表请求的 Referer：浏览器抓到的给页面地址，直接粘贴的给 None，
+    // 这里用播放列表自身的 origin 代替（有些站对不带对头的请求直接回 403）。
+    let playlist_referer: Option<String> = referer.or_else(|| origin_of(&base));
+
     // 1. 拉播放列表；主播放列表最多再跟一层，选最高码率。
-    let mut playlist = fetch_and_parse(client, &base).await?;
-    let mut media_url = base.clone();
-    // 当前这层播放列表的地址：分片、密钥都按它拼。主列表套主列表时，
-    // 第二层主列表里的清晰度地址也要按第一层选中的地址拼，不能一直用最初的 base。
-    let mut current_base = base.clone();
+    // 注意用返回的最终地址（跟随重定向后）当 base：播放列表地址本身会重定向
+    // （svip.xgplay1.com → xgplay1.dibgrt.com），分片、密钥都按最终地址拼；
+    // 按原地址拼会去请求那个只做跳转的前端，拿 403 报过期。
+    let (mut playlist, mut current_base) =
+        fetch_and_parse(client, &base, playlist_referer.as_deref()).await?;
+    let mut media_url = current_base.clone();
     let mut bandwidth: Option<u64> = None;
     for _ in 0..2 {
         match playlist {
@@ -323,9 +358,13 @@ pub async fn download_hls(
                 bandwidth = Some(variant.bandwidth);
                 let variant_url = resolve(&current_base, &variant.uri)?;
                 log::info!("[HLS] 选清晰度: 码率 {} bps, {}", variant.bandwidth, variant_url);
-                media_url = variant_url.clone();
-                current_base = variant_url.clone();
-                playlist = fetch_and_parse(client, &variant_url).await?;
+                // 变体请求的 Referer 用主列表地址；变体地址和后面的分片都按
+                // 变体请求的最终地址拼（第二层主列表里的清晰度地址也要按这层拼）。
+                let (p, final_url) =
+                    fetch_and_parse(client, &variant_url, Some(current_base.as_str())).await?;
+                media_url = final_url.clone();
+                current_base = final_url;
+                playlist = p;
             }
             Playlist::MediaPlaylist(_) => break,
         }
@@ -351,8 +390,8 @@ pub async fn download_hls(
     // 动态插进去的广告，跳过不下。两次一致就不过滤；差异太多（超过 10%）
     // 说明列表对不上，也不过滤，全部下载，宁可多下也不错下。
     if remove_ads {
-        match fetch_and_parse(client, &media_url).await {
-            Ok(Playlist::MediaPlaylist(second)) => {
+        match fetch_and_parse(client, &media_url, Some(media_url.as_str())).await {
+            Ok((Playlist::MediaPlaylist(second), _)) => {
                 let urls2: HashSet<String> = second
                     .segments
                     .iter()
@@ -382,7 +421,7 @@ pub async fn download_hls(
                     log::info!("[HLS] 去广告：两次列表一致，没有广告分片");
                 }
             }
-            Ok(_) => {
+            Ok((_, _)) => {
                 log::info!("[HLS] 去广告：第二次拉取不是媒体播放列表，不过滤");
             }
             Err(e) => {
@@ -444,7 +483,13 @@ pub async fn download_hls(
                     let key_bytes = match key_cache.get(&key_url) {
                         Some(b) => b.clone(),
                         None => {
-                            let b = fetch_bytes(client, &key_url, None).await?;
+                            let (b, _) = fetch_bytes(
+                                client,
+                                &key_url,
+                                None,
+                                Some(media_url.as_str()),
+                            )
+                            .await?;
                             let b = normalize_key(b)?;
                             key_cache.insert(key_url, b.clone());
                             b
@@ -571,6 +616,9 @@ pub async fn download_hls(
         total_secs: total_duration as f64,
     };
 
+    // 分片请求的 Referer：媒体播放列表地址（最终地址，重定向后）。
+    let media_url_str = media_url.to_string();
+
     // 流水线提速：parallel_segments 个连接一直满着，一个分片下完立刻上下一个，
     // 不用等整组都下完；先到的分片先缓存，按顺序写文件（.ts 必须按顺序拼）。
     // 原来是 8 个一组 join_all，一组里最慢的那个拖住整组，其他连接干等。
@@ -591,8 +639,10 @@ pub async fn download_hls(
             let range = plan.range;
             let key = plan.key.clone();
             let want_pts = remove_ads;
+            let seg_referer = media_url_str.clone();
             set.spawn(async move {
-                let mut data = fetch_bytes(&client, &url, range).await?;
+                let (mut data, _) =
+                    fetch_bytes(&client, &url, range, Some(seg_referer.as_str())).await?;
                 if let Some((key_bytes, iv)) = key {
                     data = decrypt_aes128(&key_bytes, &iv, data)?;
                 }
@@ -687,7 +737,13 @@ pub async fn download_hls(
     Ok(())
 }
 
-async fn fetch_and_parse(client: &reqwest::Client, url: &url::Url) -> Result<Playlist, String> {
-    let bytes = fetch_bytes(client, url.as_str(), None).await?;
-    m3u8_rs::parse_playlist_res(&bytes).map_err(|e| format!("解析播放列表失败 {url}: {e}"))
+async fn fetch_and_parse(
+    client: &reqwest::Client,
+    url: &url::Url,
+    referer: Option<&str>,
+) -> Result<(Playlist, url::Url), String> {
+    let (bytes, final_url) = fetch_bytes(client, url.as_str(), None, referer).await?;
+    let playlist =
+        m3u8_rs::parse_playlist_res(&bytes).map_err(|e| format!("解析播放列表失败 {url}: {e}"))?;
+    Ok((playlist, final_url))
 }

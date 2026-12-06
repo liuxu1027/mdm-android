@@ -349,18 +349,18 @@ private fun MainScreenContent(viewModel: MainViewModel) {
     // 添加链接的统一提交逻辑（添加对话框与解析页媒体流输入框共用）：
     // 单条 YouTube 走解析、单条 ppnix 剧集页走剧集解析、其余走批量添加；
     // 裸 info-hash 先补成 magnet:? 链接。
-    val submitLink: (String, String?, Int?, Int?) -> Unit = { link, name, height, audio ->
+    val submitLink: (String, String?, Int?, Int?, String?) -> Unit = { link, name, height, audio, referer ->
         val lines = link.lines().map { normalizeMagnetHash(it.trim()) }.filter { it.isNotEmpty() }
         when {
             lines.size == 1 && isYouTubePageLink(lines[0]) -> {
-                viewModel.addLink(lines[0], name, height, audio)
+                viewModel.addLink(lines[0], name, height, audio, referer = referer)
             }
             lines.size == 1 && isPpnixSeriesPage(lines[0]) -> {
                 Toast.makeText(context, "正在读取剧集信息…", Toast.LENGTH_SHORT).show()
                 viewModel.resolveSeriesPage(lines[0])
             }
             else -> {
-                val result = viewModel.addLinks(lines.joinToString("\n"), name)
+                val result = viewModel.addLinks(lines.joinToString("\n"), name, referer)
                 val skipped = result.skippedYoutube + result.skippedSeries
                 if (result.added > 0 || skipped > 0) {
                     val message = buildString {
@@ -407,74 +407,76 @@ private fun MainScreenContent(viewModel: MainViewModel) {
         .sumOf { it.speedBytesPerSec.toLong() }
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = { Text(if (selectedTaskIds.isEmpty()) "MDM" else "已选 ${selectedTaskIds.size} 项") },
-                actions = {
-                    if (selectedTaskIds.isNotEmpty()) {
-                        TextButton(onClick = {
-                            selectedTaskIds = if (allVisibleSelected) emptySet() else filteredTasks.map { it.id }.toSet()
-                        }) { Text(if (allVisibleSelected) "取消全选" else "全选") }
-                        if (selectedTasks.any { it.state == DownloadState.DOWNLOADING }) {
-                            IconButton(onClick = {
-                                selectedTasks.filter { it.state == DownloadState.DOWNLOADING }
-                                    .forEach { viewModel.pause(it.id) }
-                            }) { Icon(Icons.Default.Pause, contentDescription = "暂停所选") }
-                        }
-                        if (selectedTasks.any {
-                                it.state == DownloadState.PAUSED || it.state == DownloadState.FAILED ||
-                                    it.state == DownloadState.QUEUED
-                            }) {
-                            IconButton(onClick = {
-                                selectedTasks.filter {
+            if (selectedTab != 4) {
+                TopAppBar(
+                    title = { Text(if (selectedTaskIds.isEmpty()) "MDM" else "已选 ${selectedTaskIds.size} 项") },
+                    actions = {
+                        if (selectedTaskIds.isNotEmpty()) {
+                            TextButton(onClick = {
+                                selectedTaskIds = if (allVisibleSelected) emptySet() else filteredTasks.map { it.id }.toSet()
+                            }) { Text(if (allVisibleSelected) "取消全选" else "全选") }
+                            if (selectedTasks.any { it.state == DownloadState.DOWNLOADING }) {
+                                IconButton(onClick = {
+                                    selectedTasks.filter { it.state == DownloadState.DOWNLOADING }
+                                        .forEach { viewModel.pause(it.id) }
+                                }) { Icon(Icons.Default.Pause, contentDescription = "暂停所选") }
+                            }
+                            if (selectedTasks.any {
                                     it.state == DownloadState.PAUSED || it.state == DownloadState.FAILED ||
                                         it.state == DownloadState.QUEUED
-                                }.forEach { viewModel.resume(it.id) }
-                            }) { Icon(Icons.Default.PlayArrow, contentDescription = "继续所选") }
-                        }
-                        IconButton(onClick = {
-                            pendingBulkRemoveIds = selectedTasks.map { it.id }.toSet()
-                            selectedTaskIds = emptySet()
-                        }) { Icon(Icons.Default.Delete, contentDescription = "移除所选") }
-                        IconButton(onClick = { selectedTaskIds = emptySet() }) {
-                            Icon(Icons.Default.Close, contentDescription = "退出多选")
-                        }
-                    } else {
-                        Text(
-                            text = formatSpeed(totalSpeed),
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(end = 8.dp)
-                        )
-                        IconButton(onClick = {
-                            viewModel.updateThemeStyle(
-                                when (viewModel.themeStyle) {
-                                    "default" -> "light"
-                                    else -> "default"
+                                }) {
+                                IconButton(onClick = {
+                                    selectedTasks.filter {
+                                        it.state == DownloadState.PAUSED || it.state == DownloadState.FAILED ||
+                                            it.state == DownloadState.QUEUED
+                                    }.forEach { viewModel.resume(it.id) }
+                                }) { Icon(Icons.Default.PlayArrow, contentDescription = "继续所选") }
+                            }
+                            IconButton(onClick = {
+                                pendingBulkRemoveIds = selectedTasks.map { it.id }.toSet()
+                                selectedTaskIds = emptySet()
+                            }) { Icon(Icons.Default.Delete, contentDescription = "移除所选") }
+                            IconButton(onClick = { selectedTaskIds = emptySet() }) {
+                                Icon(Icons.Default.Close, contentDescription = "退出多选")
+                            }
+                        } else {
+                            Text(
+                                text = formatSpeed(totalSpeed),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 8.dp)
+                            )
+                            IconButton(onClick = {
+                                viewModel.updateThemeStyle(
+                                    when (viewModel.themeStyle) {
+                                        "default" -> "light"
+                                        else -> "default"
+                                    }
+                                )
+                            }) {
+                                Icon(
+                                    if (viewModel.themeStyle == "default") Icons.Rounded.LightMode
+                                    else Icons.Rounded.DarkMode,
+                                    contentDescription = "切换主题"
+                                )
+                            }
+                            if (hasFinished) {
+                                IconButton(onClick = { viewModel.clearFinished() }) {
+                                    Icon(Icons.Default.Clear, contentDescription = "清除已完成")
                                 }
-                            )
-                        }) {
-                            Icon(
-                                if (viewModel.themeStyle == "default") Icons.Rounded.LightMode
-                                else Icons.Rounded.DarkMode,
-                                contentDescription = "切换主题"
-                            )
-                        }
-                        if (hasFinished) {
-                            IconButton(onClick = { viewModel.clearFinished() }) {
-                                Icon(Icons.Default.Clear, contentDescription = "清除已完成")
+                            }
+                            IconButton(onClick = { showSettings = true }) {
+                                Icon(Icons.Default.Settings, contentDescription = "设置")
+                            }
+                            IconButton(onClick = {
+                                if (hasActiveDownload) showExitConfirm = true else doExit()
+                            }) {
+                                Icon(Icons.Default.ExitToApp, contentDescription = "退出")
                             }
                         }
-                        IconButton(onClick = { showSettings = true }) {
-                            Icon(Icons.Default.Settings, contentDescription = "设置")
-                        }
-                        IconButton(onClick = {
-                            if (hasActiveDownload) showExitConfirm = true else doExit()
-                        }) {
-                            Icon(Icons.Default.ExitToApp, contentDescription = "退出")
-                        }
                     }
-                }
-            )
+                )
+            }
         },
         floatingActionButton = {
             if (selectedTab == 0) {
@@ -553,14 +555,14 @@ private fun MainScreenContent(viewModel: MainViewModel) {
                         viewModel.startMagnetPicker(normalizeMagnetHash(magnet))
                         selectedTab = 0
                     },
-                    onSubmitMediaLink = { link -> submitLink(link, null, null, null) },
+                    onSubmitMediaLink = { link -> submitLink(link, null, null, null, null) },
                     onOpenAddDialog = { showAddDialog = true }
                 )
                 3 -> StatsTab(viewModel = viewModel, tasks = tasks)
                 4 -> BrowserTab(
                     lastUrl = browserUrl,
                     onUrlChange = { browserUrl = it },
-                    onSubmitLink = { link, name -> submitLink(link, name, null, null) }
+                    onSubmitLink = { link, name -> submitLink(link, name, null, null, browserUrl) }
                 )
             }
         }
@@ -575,7 +577,7 @@ private fun MainScreenContent(viewModel: MainViewModel) {
                 torrentFilePicker.launch(arrayOf("application/x-bittorrent"))
             },
             onConfirm = { link, name, height, audio ->
-                submitLink(link, name, height, audio)
+                submitLink(link, name, height, audio, null)
                 showAddDialog = false
             }
         )

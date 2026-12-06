@@ -388,7 +388,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         targetHeight: Int? = null,
         audioCeiling: Int? = null,
         pickMagnetFiles: Boolean = true,
-        magnetFiles: List<UInt>? = null
+        magnetFiles: List<UInt>? = null,
+        referer: String? = null
     ) {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) return
@@ -429,6 +430,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (!filename.isNullOrBlank()) {
                 putExtra(DownloadForegroundService.EXTRA_FILENAME, filename.trim())
             }
+            // 浏览器抓到的链接把所在页面地址当 Referer 传下去：有些站对不带
+            // Referer 的请求直接回 403（按过期报）。没有就不传。
+            if (!referer.isNullOrBlank()) {
+                putExtra(DownloadForegroundService.EXTRA_REFERER, referer.trim())
+            }
         }
         ContextCompat.startForegroundService(ctx, intent)
     }
@@ -449,7 +455,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * 只有一行时行为与 addLink 相同（文件名透传）；多行时文件名忽略，每行按链接取名。
      * YouTube 链接和剧集页地址跳过不加（请逐条添加，剧集页请单独粘贴）。
      */
-    fun addLinks(rawText: String, filename: String? = null): AddLinksResult {
+    fun addLinks(rawText: String, filename: String? = null, referer: String? = null): AddLinksResult {
         val lines = rawText.lines().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (lines.isEmpty()) return AddLinksResult(0, 0, 0)
         var added = 0
@@ -464,7 +470,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     // 单条磁力走选择框时任务还没建（等用户勾选才建），不计入 added，
                     // 否则“已添加 1 个任务”的提示会在用户取消选择后撒谎。
                     val isSingleMagnetPicker = lines.size == 1 && line.startsWith("magnet:?")
-                    addLink(line, filename = if (lines.size == 1) filename else null, pickMagnetFiles = lines.size == 1)
+                    addLink(line, filename = if (lines.size == 1) filename else null, pickMagnetFiles = lines.size == 1, referer = if (lines.size == 1) referer else null)
                     if (!isSingleMagnetPicker) added++
                 }
             }

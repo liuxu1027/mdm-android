@@ -573,6 +573,7 @@ impl DownloadEngine {
         url: String,
         filename: Option<String>,
         connections: u32,
+        referer: Option<String>,
     ) -> Result<String, MdmError> {
         let parsed = url::Url::parse(&url).map_err(|_| MdmError::InvalidInput {
             reason: "无效的 URL".into(),
@@ -635,7 +636,7 @@ impl DownloadEngine {
             save_path,
             conns
         );
-        self.run_http(id.clone(), parsed, save_path, conns, false, 0);
+        self.run_http(id.clone(), parsed, save_path, conns, false, 0, referer);
 
         Ok(id)
     }
@@ -645,6 +646,7 @@ impl DownloadEngine {
         &self,
         url: String,
         filename: Option<String>,
+        referer: Option<String>,
     ) -> Result<String, MdmError> {
         let parsed = url::Url::parse(&url).map_err(|_| MdmError::InvalidInput {
             reason: "无效的 URL".into(),
@@ -702,7 +704,7 @@ impl DownloadEngine {
 
         self.insert_task(task);
         log::info!("[HLS] 添加任务: {} -> {:?}", resolved_name, save_path);
-        self.run_hls(id.clone(), parsed, save_path);
+        self.run_hls(id.clone(), parsed, save_path, referer);
 
         Ok(id)
     }
@@ -912,7 +914,7 @@ impl DownloadEngine {
                 let conns = task.active_connections;
                 let shown = task.downloaded_bytes;
                 self.update_state(&id, DownloadState::Queued)?;
-                self.run_http(id, parsed, save_path, conns, true, shown);
+                self.run_http(id, parsed, save_path, conns, true, shown, None);
                 Ok(())
             }
             DownloadKind::Hls => {
@@ -923,8 +925,10 @@ impl DownloadEngine {
                 let save_path = PathBuf::from(&task.save_path);
                 // 分片下载支持断点续传：保留已下的部分和进度文件，
                 // 从上次断的地方继续（见 hls::progress_path）。
+                // 续传时没有页面 Referer（不进任务记录）：hls 里用播放列表自身的
+                // origin 代替。
                 self.update_state(&id, DownloadState::Queued)?;
-                self.run_hls(id, parsed, save_path);
+                self.run_hls(id, parsed, save_path, None);
                 Ok(())
             }
             _ => {
@@ -1346,15 +1350,27 @@ impl DownloadEngine {
         connections: u32,
         resume: bool,
         shown: u64,
+        referer: Option<String>,
     ) {
         let mut opts = Options::default();
         opts.max_connections = connections.clamp(1, 32);
         let limit = self.speed_limit_bps.lock().map(|g| *g).unwrap_or(0);
         opts.speed_limit = if limit == 0 { None } else { Some(limit) };
 
+        // 浏览器抓到的链接把所在页面地址当 Referer 一起传下去：有些站对不带
+        // Referer 的请求直接回 403（按过期报）。只接受能解析成 URL 的值；
+        // 续传/恢复时没有 Referer（不进任务记录），直接不带。
+        let referer = referer.filter(|r| url::Url::parse(r).is_ok());
+        let mut headers = http::HeaderMap::new();
+        if let Some(r) = referer.as_deref() {
+            if let Ok(v) = http::HeaderValue::from_str(r) {
+                headers.insert(http::header::REFERER, v);
+            }
+        }
+
         let req = Request {
             url,
-            headers: http::HeaderMap::new(),
+            headers,
             dest: Destination::Free(save_path.clone()),
         };
 
@@ -1483,7 +1499,7 @@ impl DownloadEngine {
 
     /// 下载一个 m3u8 视频：用上游打过补丁的 TLS 客户端拉播放列表和分片，
     /// 进度直接写进任务列表。
-    fn run_hls(&self, task_id: String, url: url::Url, save_path: PathBuf) {
+    fn run_hls(&self, task_id: String, url: url::Url, save_path: PathBuf, referer: Option<String>) {
         let tasks = Arc::clone(&self.tasks);
         let listener = Arc::clone(&self.listener);
         let cancels = Arc::clone(&self.hls_cancels);
@@ -1493,6 +1509,8 @@ impl DownloadEngine {
         let max_concurrent_tasks = Arc::clone(&self.max_concurrent_tasks);
         let active_tasks = Arc::clone(&self.active_tasks);
         let cancel = Arc::new(AtomicBool::new(false));
+        // Referer 只接受能解析成 URL 的值；没有就由 hls 里用播放列表自身的 origin 代替。
+        let referer = referer.filter(|r| url::Url::parse(r).is_ok());
         if let Ok(mut map) = cancels.lock() {
             map.insert(task_id.clone(), Arc::clone(&cancel));
         }
@@ -1553,6 +1571,8 @@ impl DownloadEngine {
                     },
                     remove_ads,
                     parallel_segments,
+                    // 重试循环里每次调用都要一份：clone 出来传进去。
+                    referer.clone(),
                 )
                 .await;
                 if r.is_ok() {
