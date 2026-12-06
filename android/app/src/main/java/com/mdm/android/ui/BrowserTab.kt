@@ -40,7 +40,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
@@ -167,7 +166,21 @@ import org.json.JSONTokener
  *    “去广告”开关和“已拦截 N”不再占工具栏位置。
  *  - 地址栏去掉后面的搜索（放大镜）按钮，只剩后退/前进/刷新/输入框/星星；
  *    输入框本来就有 imeAction=Go + onGo 提交（回车走通），只删按钮，并在
- *    onGo 里补上收起键盘；输入框占满剩余宽度。
+ *    onGo 里补上收起键盘；输入框占满剩余宽度。（后退按钮在 item 42 去掉了，
+ *    见下面。）
+ *
+ * item 42（历史记录 + 地址栏排版；YouTube 修法已撤）：
+ *  - YouTube 开去广告就加载不了：用户在 154 上试出是三组 AdGuard ABP 规则
+ *    （中文广告 filter_224、弹窗广告 filter_19、恼人广告 filter_14）的问题，
+ *    关掉三组就正常了，不用修；item 42 里那套 overlay 脚本修法已整个撤掉，
+ *    OVERLAY_BLOCK_JS 恢复原样。
+ *  - 历史记录：主页面加载完成时记一条（标题+网址+时间），存 mdm_settings 的
+ *    browser_history（JSON 数组，照抄书签做法），最多 100 条，同网址只留
+ *    最新一条放最前面；工具栏第二行“书签”旁边加“历史”按钮，点开对话框
+ *    （照抄书签对话框）：标题+网址小字+时间，点一条打开，每条可删，左下角
+ *    “清空全部”；不记 about:blank 和空地址。
+ *  - 地址栏去掉后退按钮，只留前进（系统返回手势/返回键还能后退）；输入框
+ *    移到最左边，新顺序：输入框（占满剩余宽度）→ 前进 → 刷新 → 星星书签。
  *
  * 已知限制：
  *  - 浏览器里的登录态（Cookie）只留在 WebView 里；下载引擎入口（ACTION_ADD_HTTP/HLS）
@@ -193,6 +206,7 @@ private const val PREF_ADBLOCK = "browser_adblock"
 private const val PREF_OVERLAY_BLOCK = "browser_overlay_block"
 private const val PREF_CUSTOM_FILTERS = "browser_custom_filters"
 private const val PREF_BOOKMARKS = "browser_bookmarks"
+private const val PREF_HISTORY = "browser_history"
 private const val PREF_FILTER_META = "browser_filter_meta"
 private const val PREF_WHITELIST = "browser_whitelist"
 private const val PREF_CUSTOM_SOURCES = "browser_filter_sources"
@@ -282,6 +296,7 @@ private val MEDIA_EXTS = setOf(
 private data class FoundLink(val url: String, val kind: String)
 
 private data class Bookmark(val title: String, val url: String)
+private data class HistoryEntry(val title: String, val url: String, val time: Long)
 
 private fun isAdUrl(url: String): Boolean {
     val host = try {
@@ -382,6 +397,38 @@ private fun saveBookmarks(prefs: SharedPreferences, list: List<Bookmark>) {
         arr.put(JSONObject().put("t", b.title).put("u", b.url))
     }
     prefs.edit().putString(PREF_BOOKMARKS, arr.toString()).apply()
+}
+
+/** 历史记录（item 42）：mdm_settings 的 browser_history，JSON 数组，每项 {"t": 标题, "u": 网址, "ts": 毫秒时间戳}。 */
+private fun loadHistory(prefs: SharedPreferences): List<HistoryEntry> {
+    val raw = prefs.getString(PREF_HISTORY, "") ?: return emptyList()
+    if (raw.isBlank()) return emptyList()
+    return try {
+        val arr = JSONArray(raw)
+        (0 until arr.length()).mapNotNull { i ->
+            val obj = arr.optJSONObject(i) ?: return@mapNotNull null
+            val url = obj.optString("u").trim()
+            if (url.isBlank()) return@mapNotNull null
+            HistoryEntry(title = obj.optString("t").trim(), url = url, time = obj.optLong("ts", 0L))
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
+private fun saveHistory(prefs: SharedPreferences, list: List<HistoryEntry>) {
+    val arr = JSONArray()
+    for (h in list) {
+        arr.put(JSONObject().put("t", h.title).put("u", h.url).put("ts", h.time))
+    }
+    prefs.edit().putString(PREF_HISTORY, arr.toString()).apply()
+}
+
+/** 历史记录的时间显示（item 42）：今天的只显示 HH:mm，其余显示 MM-dd HH:mm。 */
+private fun formatHistoryTime(time: Long): String {
+    val dayFmt = SimpleDateFormat("yyyyMMdd", Locale.getDefault())
+    val sameDay = dayFmt.format(Date(time)) == dayFmt.format(Date(System.currentTimeMillis()))
+    return SimpleDateFormat(if (sameDay) "HH:mm" else "MM-dd HH:mm", Locale.getDefault()).format(Date(time))
 }
 
 /**
@@ -793,11 +840,14 @@ private val INDEX_NAME = Regex("^index([-_ ].+|\\d+)?$", RegexOption.IGNORE_CASE
 private val SEGMENT_NAME = Regex("^(seg|chunk|part|frag|file)[-_ ]?\\d+$", RegexOption.IGNORE_CASE)
 private val PURE_DIGITS = Regex("^\\d+$")
 private val LONG_HEX_RUN = Regex("[0-9a-f]{16,}", RegexOption.IGNORE_CASE)
+/** 清晰度/画质标签（item 41）：1080P/720P/480P/4K/8K/HD/SD 这类只是清晰度，不是名字。 */
+private val QUALITY_LABEL = Regex("^(\\d{3,4}p|4k|8k|hd|sd|fhd|uhd|qhd|2k)$", RegexOption.IGNORE_CASE)
 
 /**
  * 地址里猜出来的名字是不是正经文件名。
  * 没意义的：index.m3u8、index_xxx.ts、playlist/master/mixed 这类通用播放列表名、
- * seg-12.ts 这类分片名、纯数字、纯哈希（16 位以上十六进制串）。
+ * seg-12.ts 这类分片名、纯数字、纯哈希（16 位以上十六进制串）、
+ * 1080P/720P/4K/HD 这类清晰度标签（ppnix 的 /info/m3u8/{id}/1080P.m3u8）。
  */
 private fun isMeaningfulFileName(name: String?): Boolean {
     if (name.isNullOrBlank() || !name.contains('.')) return false
@@ -809,6 +859,7 @@ private fun isMeaningfulFileName(name: String?): Boolean {
     if (SEGMENT_NAME.matches(stem)) return false
     if (PURE_DIGITS.matches(stem)) return false
     if (LONG_HEX_RUN.containsMatchIn(stem)) return false
+    if (QUALITY_LABEL.matches(stem)) return false
     return true
 }
 
@@ -1189,6 +1240,9 @@ private class BrowserTabState(val id: Int) {
 
     fun addFound(url: String, kind: String, isBlocked: (String) -> Boolean) {
         if (url.isBlank()) return
+        // blob:/data: 不是真实网络地址（hls.js 的 MSE 播放地址只在页面内有效），下不了，不进列表。
+        val lower = url.lowercase()
+        if (lower.startsWith("blob:") || lower.startsWith("data:")) return
         if (isBlocked(url)) return
         if (!foundSet.add(url)) return
         if (foundUrls.size >= 200) {
@@ -1230,6 +1284,7 @@ fun BrowserTab(
     var customFilterText by remember { mutableStateOf(prefs.getString(PREF_CUSTOM_FILTERS, "") ?: "") }
     var customRuleCount by remember { mutableIntStateOf(parseCustomFilters(customFilterText).size) }
     var showBookmarks by remember { mutableStateOf(false) }
+    var showHistory by remember { mutableStateOf(false) }
     // 广告过滤设置页（item 40）：列表开关/下载信息/自定义源/白名单的状态都放这里。
     var showFilterSettings by remember { mutableStateOf(false) }
     var showAddSourceDialog by remember { mutableStateOf(false) }
@@ -1246,6 +1301,7 @@ fun BrowserTab(
     // 下载列表解析出的拦截域名集合（只放内存；重建在后台线程做，写回走主线程）。
     val filterSets = remember { FilterDomainSets() }
     var bookmarks by remember { mutableStateOf(loadBookmarks(prefs)) }
+    var history by remember { mutableStateOf(loadHistory(prefs)) }
     // 主题色：工具栏底色、WebView 背景、起始页配色都跟随当前主题（item 35）。
     val toolbarSurface = MaterialTheme.colorScheme.surface
     val pageBackground = MaterialTheme.colorScheme.background
@@ -1316,6 +1372,15 @@ fun BrowserTab(
         } catch (_: Exception) {
             finish(null)
         }
+    }
+
+    /** 历史记录（item 42）：新记录放最前面，同网址只留最新一条，最多 100 条。 */
+    fun recordHistory(url: String, title: String) {
+        if (url.isBlank() || url == "about:blank") return
+        val entry = HistoryEntry(title = title.ifBlank { url }, url = url, time = System.currentTimeMillis())
+        val updated = (listOf(entry) + history.filter { it.url != url }).take(100)
+        history = updated
+        saveHistory(prefs, updated)
     }
 
     /**
@@ -1395,6 +1460,11 @@ fun BrowserTab(
                         tab.url = url
                         tab.urlInput = url
                         if (tab === tabs.getOrNull(activeTabIndex)) onUrlChange(url)
+                    }
+                    // 历史记录（item 42）：主页面加载完成时记一条；iframe 回调的 url
+                    // 和当前页不一致，不记。
+                    if (url != null && url != "about:blank" && url == view?.url) {
+                        recordHistory(url, tab.title)
                     }
                     tab.canGoBack = view?.canGoBack() ?: false
                     tab.canGoForward = view?.canGoForward() ?: false
@@ -1845,21 +1915,6 @@ fun BrowserTab(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            IconButton(
-                enabled = activeTab.canGoBack,
-                onClick = { activeTab.webView?.goBack() }
-            ) {
-                Icon(Icons.Rounded.ArrowBack, contentDescription = "后退")
-            }
-            IconButton(
-                enabled = activeTab.canGoForward,
-                onClick = { activeTab.webView?.goForward() }
-            ) {
-                Icon(Icons.Rounded.ArrowForward, contentDescription = "前进")
-            }
-            IconButton(onClick = { activeTab.webView?.reload() }) {
-                Icon(Icons.Rounded.Refresh, contentDescription = "刷新")
-            }
             OutlinedTextField(
                 value = activeTab.urlInput,
                 onValueChange = { activeTab.urlInput = it },
@@ -1872,6 +1927,15 @@ fun BrowserTab(
                 }),
                 modifier = Modifier.weight(1f)
             )
+            IconButton(
+                enabled = activeTab.canGoForward,
+                onClick = { activeTab.webView?.goForward() }
+            ) {
+                Icon(Icons.Rounded.ArrowForward, contentDescription = "前进")
+            }
+            IconButton(onClick = { activeTab.webView?.reload() }) {
+                Icon(Icons.Rounded.Refresh, contentDescription = "刷新")
+            }
             IconButton(onClick = { toggleBookmark() }) {
                 Icon(
                     if (isBookmarked) Icons.Rounded.Star else Icons.Rounded.StarBorder,
@@ -1893,6 +1957,7 @@ fun BrowserTab(
                 Text(if (customRuleCount > 0) "过滤器（$customRuleCount）" else "过滤器")
             }
             TextButton(onClick = { showBookmarks = true }) { Text("书签") }
+            TextButton(onClick = { showHistory = true }) { Text("历史") }
             TextButton(onClick = { runScan() }) { Text("扫描本页") }
             Spacer(modifier = Modifier.weight(1f))
             TextButton(
@@ -2397,6 +2462,85 @@ fun BrowserTab(
             },
             confirmButton = {
                 TextButton(onClick = { showBookmarks = false }) { Text("关闭") }
+            }
+        )
+    }
+
+    if (showHistory) {
+        // 历史记录（item 42）：点一条打开，点删除删掉，左下角“清空全部”。
+        AlertDialog(
+            onDismissRequest = { showHistory = false },
+            title = { Text("历史记录（${history.size}）") },
+            text = {
+                if (history.isEmpty()) {
+                    Text(
+                        "还没有浏览记录",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 480.dp)) {
+                        items(history, key = { it.url }) { entry ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth()
+                                    .clickable {
+                                        showHistory = false
+                                        goTo(entry.url)
+                                    }
+                                    .padding(vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        entry.title.ifBlank { entry.url },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                    Text(
+                                        entry.url,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        formatHistoryTime(entry.time),
+                                        maxLines = 1,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        val updated = history.filter { it.url != entry.url }
+                                        history = updated
+                                        saveHistory(prefs, updated)
+                                    },
+                                    modifier = Modifier.size(24.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Delete,
+                                        contentDescription = "删除历史记录",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showHistory = false }) { Text("关闭") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        history = emptyList()
+                        saveHistory(prefs, emptyList())
+                    }
+                ) { Text("清空全部") }
             }
         )
     }
