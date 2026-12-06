@@ -864,6 +864,50 @@ private fun isMeaningfulFileName(name: String?): Boolean {
 }
 
 /**
+ * 集数标记（item 43）：标题里已有集数时不用再补。
+ * 认：中文“第12集/第12话”、EP12/E12（前面不能是字母或数字，免得 STEP12 这类误伤）、S01E12。
+ */
+private val EPISODE_IN_TITLE = listOf(
+    Regex("第\\d+[集话]"),
+    Regex("(?<![A-Za-z0-9])EP?\\d+", RegexOption.IGNORE_CASE),
+    Regex("S\\d+E\\d+", RegexOption.IGNORE_CASE)
+)
+
+/** 标题里是不是已经有集数标记（大小写不敏感）。 */
+private fun titleHasEpisode(title: String): Boolean {
+    return EPISODE_IN_TITLE.any { it.containsMatchIn(title) }
+}
+
+/**
+ * 从地址里找集数（item 43）：播电视剧时页面标题常常只有剧名、没有集数，集数藏在地址里。
+ * 顺序：中文“第12集/第12话”→ S01E12 → EP12 → E12 → episode-12 → 最后一段纯数字。
+ * 1080P/720P/4K 这类清晰度标签不是集数；纯数字只取 1..9999，且 1900..2099 当年份不取、
+ * 超过 4 位的当视频 ID 不取。
+ */
+private fun extractEpisodeNumber(url: String): Int? {
+    val decoded = runCatching {
+        URLDecoder.decode(url.substringBefore('?').substringBefore('#'), "UTF-8")
+    }.getOrNull() ?: url.substringBefore('?').substringBefore('#')
+    Regex("第(\\d+)[集话]").find(decoded)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        ?.takeIf { it in 1..9999 }?.let { return it }
+    Regex("S\\d+E(\\d+)", RegexOption.IGNORE_CASE).find(decoded)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        ?.takeIf { it in 1..9999 }?.let { return it }
+    Regex("(?<![A-Za-z0-9])EP(\\d+)", RegexOption.IGNORE_CASE).find(decoded)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        ?.takeIf { it in 1..9999 }?.let { return it }
+    Regex("(?<![A-Za-z0-9])E(\\d+)", RegexOption.IGNORE_CASE).find(decoded)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        ?.takeIf { it in 1..9999 }?.let { return it }
+    Regex("episode[-_]?(\\d+)", RegexOption.IGNORE_CASE).find(decoded)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        ?.takeIf { it in 1..9999 }?.let { return it }
+    // 最后一段是纯数字（ppnix 的 /info/m3u8/{id}/12.m3u8 里的 12）。
+    val lastStem = decoded.substringAfterLast('/').substringBeforeLast('.', "").trim()
+    if (PURE_DIGITS.matches(lastStem)) {
+        val n = lastStem.toIntOrNull()
+        if (n != null && n in 1..9999 && n !in 1900..2099) return n
+    }
+    return null
+}
+
+/**
  * 清理页面标题当文件名：去掉站名后缀和“在线观看/在线播放”这类词。
  * 常见标题形如“xxx第12集在线观看 - xxx影院”“xxx第12集 | xxx影院”。
  */
@@ -905,7 +949,14 @@ private fun resolveDownloadName(url: String, cdName: String?, pageTitle: String?
     if (isMeaningfulFileName(guessed)) return sanitizeFileName(guessed!!)
     cleanPageTitle(pageTitle ?: "")?.let { title ->
         val ext = guessed?.substringAfterLast('.', "")?.takeIf { it.isNotEmpty() && it.length <= 10 }
-        val name = if (ext != null && !title.endsWith(".$ext", ignoreCase = true)) "$title.$ext" else title
+        // 集数（item 43）：标题里没有集数时，从地址里找集数缀上（如“剧名”+ 12 →“剧名第12集”）。
+        // 只在走页面标题定名这条路时补；地址文件名本身就是正经文件名时不动。
+        val base = if (!titleHasEpisode(title)) {
+            extractEpisodeNumber(url)?.let { ep -> "$title第${ep}集" } ?: title
+        } else {
+            title
+        }
+        val name = if (ext != null && !base.endsWith(".$ext", ignoreCase = true)) "$base.$ext" else base
         return sanitizeFileName(name)
     }
     return guessed?.let { sanitizeFileName(it) }
@@ -1268,7 +1319,10 @@ private class BrowserTabState(val id: Int) {
 fun BrowserTab(
     lastUrl: String,
     onUrlChange: (String) -> Unit,
-    onSubmitLink: (String, String?) -> Unit
+    onSubmitLink: (String, String?) -> Unit,
+    // 切标签修法（item 43）：MainScreen 让浏览器常驻组合、切走只隐藏不 dispose；
+    // visible=false 时后退键不归浏览器、WebView 不挂接（首次打开前不预加载）。
+    visible: Boolean = true
 ) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("mdm_settings", Context.MODE_PRIVATE) }
@@ -1314,7 +1368,8 @@ fun BrowserTab(
     val activeTab = tabs.getOrNull(activeTabIndex) ?: tabs.first()
 
     // 手机后退键：当前标签的 WebView 能后退时先在 WebView 内后退，否则走系统默认（item 35）。
-    BackHandler(enabled = activeTab.canGoBack) { activeTab.webView?.goBack() }
+    // 切走隐藏时不归浏览器管（visible=false 时不拦截其它标签的后退键）。
+    BackHandler(enabled = visible && activeTab.canGoBack) { activeTab.webView?.goBack() }
 
     // 首次进浏览器时从缓存文件重建下载列表的域名集合（item 40；后台线程做，
     // StevenBlack 解析要一阵子，别堵主线程；没下过的组没有缓存文件，直接跳过）。
@@ -1918,7 +1973,7 @@ fun BrowserTab(
             OutlinedTextField(
                 value = activeTab.urlInput,
                 onValueChange = { activeTab.urlInput = it },
-                placeholder = { Text("输入网址，如 https://example.com") },
+                // item 43：提示词去掉（太长会换行把框撑高）；singleLine = true 让框固定单行高度。
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                 keyboardActions = KeyboardActions(onGo = {
@@ -1977,7 +2032,10 @@ fun BrowserTab(
             AndroidView(
                 factory = { ctx -> FrameLayout(ctx) },
                 modifier = Modifier.fillMaxSize(),
-                update = { container -> syncActiveWebView(container) },
+                // 切标签修法（item 43）：只在可见时挂接 WebView。隐藏时不新建、不重载，
+                // WebView 留在 0 尺寸的容器里；切回来 update 再跑一次，sync 时已挂好就什么都不做。
+                // 首次打开前 visible=false，不预加载上次网址。
+                update = { container -> if (visible) syncActiveWebView(container) },
                 onRelease = { container -> container.removeAllViews() }
             )
         }

@@ -559,10 +559,20 @@ private fun MainScreenContent(viewModel: MainViewModel) {
                     onOpenAddDialog = { showAddDialog = true }
                 )
                 3 -> StatsTab(viewModel = viewModel, tasks = tasks)
-                4 -> BrowserTab(
+            }
+            // 浏览器常驻（item 43 切标签修法）：切走时只隐藏、不 dispose，
+            // 里面 remember 的 tabs/WebView 全留着，切回来只恢复显示，不重建、不重载。
+            // 0 尺寸的 Box 不占位置、不截获触摸；其它四个标签的切换行为不动。
+            Box(
+                modifier = Modifier.then(
+                    if (selectedTab == 4) Modifier.fillMaxSize() else Modifier.size(0.dp)
+                )
+            ) {
+                BrowserTab(
                     lastUrl = browserUrl,
                     onUrlChange = { browserUrl = it },
-                    onSubmitLink = { link, name -> submitLink(link, name, null, null, browserUrl) }
+                    onSubmitLink = { link, name -> submitLink(link, name, null, null, browserUrl) },
+                    visible = selectedTab == 4
                 )
             }
         }
