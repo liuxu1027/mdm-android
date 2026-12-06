@@ -851,6 +851,38 @@ fun BrowserTab(
     }
 
     /**
+     * 提交下载并定文件名（item 38）：服务器文件名 > 地址里的正经文件名 > 页面标题 > 地址猜名。
+     * 页面标题优先取提交那一刻的 document.title（异步 JS，最新鲜）；JS 回调万一不回来
+     * （页面刚好销毁），500ms 后用 tab.title（onReceivedTitle 在记的）兜底提交，不丢下载。
+     * 磁力不走这里（没有文件名概念，走原来的 onSubmitLink 直通）。
+     * 注意：必须放在 createTabWebView 之前——Kotlin 局部函数只能在声明之后调用，
+     * 之前放在它后面，下载监听里的调用（1004 行）编译不过（#152 失败原因）。
+     */
+    fun submitDownload(url: String, cdName: String? = null) {
+        val tab = tabs.getOrNull(activeTabIndex) ?: tabs.firstOrNull() ?: return
+        val webView = tab.webView
+        val fallbackTitle = tab.title
+        var submitted = false
+        fun finish(liveTitle: String?) {
+            if (submitted) return
+            submitted = true
+            onSubmitLink(url, resolveDownloadName(url, cdName, liveTitle ?: fallbackTitle))
+        }
+        if (webView == null) {
+            finish(null)
+            return
+        }
+        try {
+            webView.evaluateJavascript("document.title") { result ->
+                finish(parseJsString(result))
+            }
+            mainHandler.postDelayed({ finish(null) }, 500)
+        } catch (_: Exception) {
+            finish(null)
+        }
+    }
+
+    /**
      * 建一个标签的 WebView：item 34/35 的全部配置（clients、监听器、JS 桥、
      * 广告拦截、Cookie）照搬，只是按标签创建，回调都写回所属标签自己的状态。
      * 注意：回调里不要直接拿外层的 activeTab（那是创建时组合的值，会变旧），
@@ -1120,36 +1152,6 @@ fun BrowserTab(
             } else {
                 Toast.makeText(context, "本页没有发现可下载链接", Toast.LENGTH_SHORT).show()
             }
-        }
-    }
-
-    /**
-     * 提交下载并定文件名（item 38）：服务器文件名 > 地址里的正经文件名 > 页面标题 > 地址猜名。
-     * 页面标题优先取提交那一刻的 document.title（异步 JS，最新鲜）；JS 回调万一不回来
-     * （页面刚好销毁），500ms 后用 tab.title（onReceivedTitle 在记的）兜底提交，不丢下载。
-     * 磁力不走这里（没有文件名概念，走原来的 onSubmitLink 直通）。
-     */
-    fun submitDownload(url: String, cdName: String? = null) {
-        val tab = tabs.getOrNull(activeTabIndex) ?: tabs.firstOrNull() ?: return
-        val webView = tab.webView
-        val fallbackTitle = tab.title
-        var submitted = false
-        fun finish(liveTitle: String?) {
-            if (submitted) return
-            submitted = true
-            onSubmitLink(url, resolveDownloadName(url, cdName, liveTitle ?: fallbackTitle))
-        }
-        if (webView == null) {
-            finish(null)
-            return
-        }
-        try {
-            webView.evaluateJavascript("document.title") { result ->
-                finish(parseJsString(result))
-            }
-            mainHandler.postDelayed({ finish(null) }, 500)
-        } catch (_: Exception) {
-            finish(null)
         }
     }
 
