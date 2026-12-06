@@ -8,22 +8,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 
-private val MinimalistColors = darkColorScheme(
-    primary = Color(0xFFFED54F),
-    onPrimary = Color(0xFF202020),
-    secondary = Color(0xFF75B7AF),
-    onSecondary = Color(0xFF142321),
-    background = Color(0xFF202020),
-    onBackground = Color(0xFFF1F1F1),
-    surface = Color(0xFF303030),
-    onSurface = Color(0xFFF1F1F1),
-    surfaceVariant = Color(0xFF252525),
-    onSurfaceVariant = Color(0xFFBFC3C3),
-    error = Color(0xFFFFB4AB),
-    onError = Color(0xFF690005),
-    outline = Color(0xFF777777)
-)
-
 /**
  * 渐变主题：取自 Threads @mergerocks《10 gradients for your beautiful projects》，
  * 除 Synthwave、Supernova 外的 8 张（用户 2026-12-05 选定做成 8 个渐变主题）。
@@ -213,9 +197,7 @@ fun MdmTheme(
     themeStyle: String,
     content: @Composable () -> Unit
 ) {
-    if (themeStyle == "minimalist") {
-        MaterialTheme(colorScheme = MinimalistColors, content = content)
-    } else {
-        MaterialTheme(content = content)
-    }
+    // 主题只剩标准（深色）/浅色 + 8 个渐变主题；Minimalist 已于 2026-12-06（item 33）移除。
+    // 浅色走全局默认浅色 Material 配色；深色与渐变主题由 MainScreen 局部包一层。
+    MaterialTheme(content = content)
 }

@@ -141,8 +141,8 @@ fun MainScreen(viewModel: MainViewModel) {
         MaterialTheme(colorScheme = gradientTheme.scheme) {
             MainScreenContent(viewModel)
         }
-    } else if (viewModel.themeStyle == "minimalist" || viewModel.themeStyle == "light") {
-        // Minimalist 走全局 MdmTheme 的深灰配色；浅色走全局默认的浅色 Material 配色。
+    } else if (viewModel.themeStyle == "light") {
+        // 浅色走全局默认的浅色 Material 配色。
         MainScreenContent(viewModel)
     } else {
         // 深色方案只包 MainScreen 这一屏（局部 MaterialTheme），
@@ -447,7 +447,6 @@ private fun MainScreenContent(viewModel: MainViewModel) {
                             viewModel.updateThemeStyle(
                                 when (viewModel.themeStyle) {
                                     "default" -> "light"
-                                    "light" -> "minimalist"
                                     else -> "default"
                                 }
                             )
@@ -2144,8 +2143,7 @@ private fun DownloadTaskCard(
     val remainingSeconds = if (totalBytes > downloadedBytes && task.speedBytesPerSec > 0uL) {
         (totalBytes - downloadedBytes) / task.speedBytesPerSec.toLong().coerceAtLeast(1L)
     } else null
-    val minimalist = MaterialTheme.colorScheme.primary == Color(0xFFFED54F)
-    val progressColor = if (minimalist) Color(0xFFFED54F) else MaterialTheme.colorScheme.primary
+    val progressColor = MaterialTheme.colorScheme.primary
     val rowBaseColor = if (selected) MaterialTheme.colorScheme.secondaryContainer
     else MaterialTheme.colorScheme.surface
     val (taskIcon, taskIconDescription) = taskFileIcon(task)
@@ -2178,7 +2176,7 @@ private fun DownloadTaskCard(
                         Icon(
                             imageVector = taskIcon,
                             contentDescription = taskIconDescription,
-                            tint = if (minimalist) Color(0xFFEAF4F2) else MaterialTheme.colorScheme.onSecondaryContainer,
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
                             modifier = Modifier.size(24.dp)
                         )
                     }
@@ -2206,7 +2204,7 @@ private fun DownloadTaskCard(
                                 DownloadKind.YOUTUBE -> "YouTube"
                             },
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (minimalist) Color(0xFF86C9C0) else MaterialTheme.colorScheme.primary,
+                            color = MaterialTheme.colorScheme.primary,
                             maxLines = 1
                         )
                     }
@@ -2214,7 +2212,7 @@ private fun DownloadTaskCard(
                         if (task.totalBytes > 0uL) add("${(animatedProgress * 100).toInt()}% · ${formatSize(animatedBytes)}")
                         else if (downloadedBytes > 0L) add(formatSize(downloadedBytes))
                         else add(stateLabel(task.state))
-                        if (!minimalist && elapsedSeconds > 0L) {
+                        if (elapsedSeconds > 0L) {
                             add(if (remainingSeconds != null) {
                                 "${formatDuration(elapsedSeconds)}/${formatDuration(remainingSeconds)}"
                             } else formatDuration(elapsedSeconds))
@@ -2235,11 +2233,6 @@ private fun DownloadTaskCard(
                             else -> if (taskCount > 1) add("$position/$taskCount")
                         }
                         if (task.speedBytesPerSec > 0uL) add(formatSpeed(task.speedBytesPerSec.toLong()))
-                        if (minimalist && elapsedSeconds > 0L) {
-                            add(if (remainingSeconds != null) {
-                                "${formatDuration(elapsedSeconds)}/${formatDuration(remainingSeconds)}"
-                            } else formatDuration(elapsedSeconds))
-                        }
                     }.joinToString(" · ")
                     Text(
                         text = metadata,
@@ -2278,21 +2271,21 @@ private fun DownloadTaskCard(
                     gradient = gradientTheme,
                     progress = animatedProgress,
                     color = progressColor,
-                    trackColor = if (minimalist) Color(0xFF212121) else MaterialTheme.colorScheme.surfaceVariant
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant
                 )
             } else if (task.state == DownloadState.DOWNLOADING || task.state == DownloadState.QUEUED) {
                 TaskProgressBar(
                     gradient = gradientTheme,
                     progress = null,
                     color = progressColor,
-                    trackColor = if (minimalist) Color(0xFF212121) else MaterialTheme.colorScheme.surfaceVariant
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant
                 )
             } else {
                 TaskProgressBar(
                     gradient = gradientTheme,
                     progress = if (task.state == DownloadState.COMPLETED) 1f else 0f,
                     color = progressColor,
-                    trackColor = if (minimalist) Color(0xFF212121) else MaterialTheme.colorScheme.surfaceVariant
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant
                 )
             }
         }
@@ -2911,11 +2904,6 @@ private fun SettingsDialog(
                             onClick = { onThemeStyleChange("light") },
                             label = { Text("浅色") }
                         )
-                        FilterChip(
-                            selected = themeStyle == "minimalist",
-                            onClick = { onThemeStyleChange("minimalist") },
-                            label = { Text("Minimalist") }
-                        )
                         for (theme in GradientThemes) {
                             FilterChip(
                                 selected = themeStyle == theme.id,
@@ -2934,10 +2922,6 @@ private fun SettingsDialog(
                             )
                         }
                     }
-                    Text(
-                        "Minimalist 使用深灰纯色界面、青绿色图标区和暖黄进度线。",
-                        style = MaterialTheme.typography.bodySmall
-                    )
                 }
                 Column {
                     Text("下载目录", style = MaterialTheme.typography.titleSmall)
