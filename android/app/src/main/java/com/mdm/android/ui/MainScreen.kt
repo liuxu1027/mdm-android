@@ -60,6 +60,7 @@ import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material3.*
@@ -158,6 +159,7 @@ fun MainScreen(viewModel: MainViewModel) {
 private fun MainScreenContent(viewModel: MainViewModel) {
     val tasks by viewModel.tasks.collectAsState()
     var selectedTab by remember { mutableIntStateOf(0) }
+    var browserUrl by remember { mutableStateOf("") }
     var showAddDialog by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var showExitConfirm by remember { mutableStateOf(false) }
@@ -511,6 +513,12 @@ private fun MainScreenContent(viewModel: MainViewModel) {
                     icon = { Icon(Icons.Rounded.BarChart, contentDescription = null) },
                     label = { Text("统计") }
                 )
+                NavigationBarItem(
+                    selected = selectedTab == 4,
+                    onClick = { selectedTab = 4; selectedTaskIds = emptySet() },
+                    icon = { Icon(Icons.Rounded.Language, contentDescription = null) },
+                    label = { Text("浏览器") }
+                )
             }
         }
     ) { padding ->
@@ -549,6 +557,11 @@ private fun MainScreenContent(viewModel: MainViewModel) {
                     onOpenAddDialog = { showAddDialog = true }
                 )
                 3 -> StatsTab(viewModel = viewModel, tasks = tasks)
+                4 -> BrowserTab(
+                    lastUrl = browserUrl,
+                    onUrlChange = { browserUrl = it },
+                    onSubmitLink = { link, name -> submitLink(link, name, null, null) }
+                )
             }
         }
     }
