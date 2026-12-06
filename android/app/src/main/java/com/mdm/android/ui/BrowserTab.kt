@@ -952,7 +952,7 @@ private fun resolveDownloadName(url: String, cdName: String?, pageTitle: String?
         // 集数（item 43）：标题里没有集数时，从地址里找集数缀上（如“剧名”+ 12 →“剧名第12集”）。
         // 只在走页面标题定名这条路时补；地址文件名本身就是正经文件名时不动。
         val base = if (!titleHasEpisode(title)) {
-            extractEpisodeNumber(url)?.let { ep -> "$title第${ep}集" } ?: title
+            extractEpisodeNumber(url)?.let { ep -> "${title}第${ep}集" } ?: title
         } else {
             title
         }
