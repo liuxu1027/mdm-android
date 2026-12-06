@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -36,6 +37,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowBack
@@ -43,10 +45,11 @@ import androidx.compose.material.icons.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Card
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -56,6 +59,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -66,12 +70,23 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import java.io.BufferedReader
 import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
 import java.net.URLDecoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -130,6 +145,30 @@ import org.json.JSONTokener
  *  - 过期链接：队首优先做不了（见下面“已知限制”），发现链接弹窗的提示改成
  *    提醒排队也会过期。
  *
+ * item 40（可设置内置广告过滤，AdAway 卡片样式；工具栏排版修）：
+ *  - “过滤器”入口改成广告过滤设置页（对话框）：总开关“去广告”+“已拦截 N”
+ *    从工具栏搬进来；每组是一个卡片（左边复选框、名称、地址小字、更新状态、
+ *    右下角“Xk hosts”数量），不是一条条规则行：AdAway 官方 hosts、
+ *    Pete Lowe blocklist、StevenBlack Unified、中文广告、弹窗广告、恼人广告，
+ *    6 组默认全开；手动过滤器（item 36 的自定义规则）是设置页里的一个单独
+ *    入口，点进去是原来的逐行编辑框；自定义源（用户自己加的名称+地址，和
+ *    内置组一样有开关/数量/更新时间，可删除）。
+ *  - 列表从网上下载更新（“更新过滤器”按钮下所有已开的组；开没下载过的组时
+ *    先下载再开），缓存放应用私有文件目录 filesDir/adblock，一组一个文件；
+ *    解析出的域名集合只放内存（启动时从缓存重建），不塞 SharedPreferences。
+ *  - hosts + ABP 混合解析（逐行流式）：hosts 行取最后一个字段当域名，跳过
+ *    # 注释、空行、localhost 等本机项和纯 IP；ABP 只取 ||域名^，
+ *    @@||域名^ 记放行例外（匹配时例外优先）；跳过 ! 注释、##/#@#/#%# 元素
+ *    隐藏与脚本规则、/正则/、URL 片段。现有内置的约 67 个中文广告域名清单
+ *    保留，作为一直生效的内置基线（不用下载、不单独成卡）。
+ *  - 网站白名单：设置页里加域名加白，白名单里的站不拦截（shouldBlockUrl
+ *    里先查白名单），支持删除。
+ *  - 工具栏第二行只剩过滤器/书签/扫描本页 + 右边“发现 N 个”（单行不换行），
+ *    “去广告”开关和“已拦截 N”不再占工具栏位置。
+ *  - 地址栏去掉后面的搜索（放大镜）按钮，只剩后退/前进/刷新/输入框/星星；
+ *    输入框本来就有 imeAction=Go + onGo 提交（回车走通），只删按钮，并在
+ *    onGo 里补上收起键盘；输入框占满剩余宽度。
+ *
  * 已知限制：
  *  - 浏览器里的登录态（Cookie）只留在 WebView 里；下载引擎入口（ACTION_ADD_HTTP/HLS）
  *    只收 URL + 文件名，不支持自定义请求头，引擎的 HTTP 请求也不带 Cookie，
@@ -143,10 +182,22 @@ import org.json.JSONTokener
  *    service 只是把 intent 转给引擎；改 service 和 Rust 不在本次改动范围内。
  *    浏览器加链接时引擎有空位会立即开始，没空位就按 FIFO 排队等，签名可能
  *    先过期；发现链接弹窗里已提醒。
+ *  - 广告过滤只按域名拦（item 40）：不做元素隐藏（## 规则不解析）；弹窗广告
+ *    和恼人广告两个 ABP 列表里很多是隐藏元素/脚本规则（##、#%#），在 mdm 里
+ *    只取其中能取的 ||域名^，效果不如完整广告拦截器；首次下载较重
+ *    （StevenBlack 约 2.5MB、恼人广告约 4.8MB），解析在后台线程做；
+ *    列表更新需要联网，失败时留旧缓存。
  */
 private const val PREF_ADBLOCK = "browser_adblock"
+/** 隐形广告遮罩拦截（adblock-overlay）单独开关，默认开；总开关关了就不注。 */
+private const val PREF_OVERLAY_BLOCK = "browser_overlay_block"
 private const val PREF_CUSTOM_FILTERS = "browser_custom_filters"
 private const val PREF_BOOKMARKS = "browser_bookmarks"
+private const val PREF_FILTER_META = "browser_filter_meta"
+private const val PREF_WHITELIST = "browser_whitelist"
+private const val PREF_CUSTOM_SOURCES = "browser_filter_sources"
+/** 每组过滤器的开关存在各自的键：browser_filter_enabled_<id>。 */
+private const val PREF_FILTER_ENABLED_PREFIX = "browser_filter_enabled_"
 private const val MAX_TABS = 10
 
 /** 内置广告/追踪域名清单（写死，不联网拉取；按 host 后缀匹配）。 */
@@ -331,6 +382,354 @@ private fun saveBookmarks(prefs: SharedPreferences, list: List<Bookmark>) {
         arr.put(JSONObject().put("t", b.title).put("u", b.url))
     }
     prefs.edit().putString(PREF_BOOKMARKS, arr.toString()).apply()
+}
+
+/**
+ * 广告过滤源（item 40，AdAway 卡片样式；hosts + ABP 混合）。
+ * 6 组默认全开（和 AdAway 截图里全勾上一致）；没下载过的显示“未下载”，
+ * 点“更新过滤器”才下载。现有内置的约 67 个中文广告域名清单（AD_DOMAINS）
+ * 保留，作为一直生效的内置基线（不用下载、不单独成卡）。
+ */
+private data class FilterSourceDef(
+    val id: String,
+    val name: String,
+    val url: String,
+    val defaultEnabled: Boolean
+)
+
+private val BUILTIN_FILTER_SOURCES = listOf(
+    FilterSourceDef(
+        "adaway", "AdAway 官方 hosts",
+        "https://adaway.org/hosts.txt", true
+    ),
+    FilterSourceDef(
+        "peterlowe", "Pete Lowe blocklist hosts",
+        "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext",
+        true
+    ),
+    FilterSourceDef(
+        "stevenblack", "StevenBlack Unified hosts",
+        "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts", true
+    ),
+    FilterSourceDef(
+        "cn_ads", "中文广告",
+        "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/filters/filter_224_Chinese/filter.txt",
+        true
+    ),
+    FilterSourceDef(
+        "popups", "弹窗广告",
+        "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/filters/filter_19_Annoyances_Popups/filter.txt",
+        true
+    ),
+    FilterSourceDef(
+        "annoyances", "恼人广告",
+        "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/filters/filter_14_Annoyances/filter.txt",
+        true
+    )
+)
+
+/** 用户自己加的过滤器源（item 40）：存在 PREF_CUSTOM_SOURCES，JSON 数组。 */
+private data class CustomFilterSource(
+    val id: String,
+    val name: String,
+    val url: String,
+    val enabled: Boolean
+)
+
+/** 一组列表的下载信息：解析出的域名数、文件大小、更新时间（毫秒）。 */
+private data class FilterMeta(val count: Int, val sizeBytes: Long, val updatedMillis: Long)
+
+/** 下载列表解析出的域名集合（只放内存；开关/更新后重建）。 */
+private class FilterDomainSets {
+    @Volatile var blocked: Set<String> = emptySet()
+    @Volatile var exceptions: Set<String> = emptySet()
+}
+
+private fun isFilterEnabledById(prefs: SharedPreferences, id: String, default: Boolean): Boolean =
+    prefs.getBoolean(PREF_FILTER_ENABLED_PREFIX + id, default)
+
+private fun isFilterEnabled(prefs: SharedPreferences, def: FilterSourceDef): Boolean =
+    isFilterEnabledById(prefs, def.id, def.defaultEnabled)
+
+private fun setFilterEnabled(prefs: SharedPreferences, id: String, enabled: Boolean) {
+    prefs.edit().putBoolean(PREF_FILTER_ENABLED_PREFIX + id, enabled).apply()
+}
+
+/** hosts 缓存目录：应用私有文件目录下的 adblock 子目录，一组一个文件。 */
+private fun filterCacheDir(context: Context): File =
+    File(context.filesDir, "adblock").apply { if (!exists()) mkdirs() }
+
+private fun filterCacheFile(context: Context, id: String): File =
+    File(filterCacheDir(context), "$id.txt")
+
+/** hosts 文件里要跳过的本机项（别把 localhost 当广告域名收进去）。 */
+private val LOCALHOST_NAMES = setOf(
+    "localhost", "localhost.localdomain", "local", "broadcasthost",
+    "ip6-localhost", "ip6-loopback", "ip6-allnodes", "ip6-allrouters", "ip6-allhosts"
+)
+
+private fun isValidDomain(d: String): Boolean {
+    if (!d.contains('.')) return false
+    if (d.startsWith(".") || d.endsWith(".") || d.startsWith("-") || d.endsWith("-")) return false
+    if (".." in d) return false
+    return d.all { it.isLetterOrDigit() || it == '.' || it == '-' }
+}
+
+/** 纯 IP 字面量（IPv4 四段数字，或含冒号的 IPv6）：不要当域名。 */
+private fun isIpLiteral(s: String): Boolean {
+    if (':' in s) return true
+    val parts = s.split('.')
+    return parts.size == 4 && parts.all { it.isNotEmpty() && it.all { c -> c.isDigit() } }
+}
+
+/** 从一条 ABP 规则里取域名（只处理 ||域名^ 形式）；取不到返回 null。 */
+private fun extractAbpDomain(rule: String): String? {
+    var r = rule.trim()
+    if (r.startsWith("||")) r = r.substring(2)
+    // 去掉 $ 后面的选项（如 $third-party、$document）。
+    val dollar = r.indexOf('$')
+    if (dollar >= 0) r = r.substring(0, dollar)
+    // 去掉 ^ 后面的部分。
+    val caret = r.indexOf('^')
+    if (caret >= 0) r = r.substring(0, caret)
+    // 去掉路径。
+    val slash = r.indexOf('/')
+    if (slash >= 0) r = r.substring(0, slash)
+    r = r.trim().lowercase()
+    if (r.isEmpty()) return null
+    if ('*' in r) return null // 通配符域名没法按后缀匹配，跳过。
+    if (!isValidDomain(r)) return null
+    return r
+}
+
+/**
+ * 过滤器列表解析（item 40）：hosts + ABP 混合，逐行流式读，不整段进内存。
+ * 返回（拦截域名集合，放行例外集合）。
+ *  - hosts 行：`IP 域名`（空格或 Tab 分隔）或单独一个域名，取最后一个字段当域名；
+ *    跳过 # 注释、空行、本机项和纯 IP。
+ *  - ABP 域名规则：只取 ||域名^（去掉后面的 $选项）；@@||域名^ 是放行规则，记例外集合。
+ *  - 跳过：! 注释、[Adblock ...] 头、## / #@# / #%# 元素隐藏与脚本规则、/正则/、
+ *    URL 片段规则、不含域名的行。弹窗广告/恼人广告两个 ABP 列表里很多是隐藏元素/
+ *    脚本规则（##、#%#），按域名拦用不上，只取其中能取的 ||域名^。
+ */
+private fun parseFilterLines(reader: BufferedReader): Pair<Set<String>, Set<String>> {
+    val blocked = mutableSetOf<String>()
+    val exceptions = mutableSetOf<String>()
+    var line: String?
+    while (reader.readLine().also { line = it } != null) {
+        val raw = line!!.trim()
+        if (raw.isEmpty()) continue
+        if (raw.startsWith("!")) continue
+        if (raw.startsWith("[")) continue
+        if (raw.startsWith("#")) continue
+        if ("##" in raw || "#@#" in raw || "#%#" in raw) continue
+        if (raw.startsWith("@@")) {
+            val domain = extractAbpDomain(raw.substring(2))
+            if (domain != null) exceptions.add(domain)
+            continue
+        }
+        if (raw.startsWith("||")) {
+            val domain = extractAbpDomain(raw)
+            if (domain != null) blocked.add(domain)
+            continue
+        }
+        if (raw.startsWith("/")) continue
+        // hosts 行：取最后一个字段当域名。
+        val domain = raw.split(Regex("\\s+")).last().trim().lowercase()
+        if (domain.isEmpty()) continue
+        if (domain in LOCALHOST_NAMES) continue
+        if (isIpLiteral(domain)) continue
+        if (!isValidDomain(domain)) continue
+        blocked.add(domain)
+    }
+    return blocked to exceptions
+}
+
+private fun parseFilterFile(file: File): Pair<Set<String>, Set<String>> {
+    if (!file.exists()) return emptySet<String>() to emptySet()
+    return try {
+        BufferedReader(InputStreamReader(FileInputStream(file), Charsets.UTF_8)).use { parseFilterLines(it) }
+    } catch (_: Exception) {
+        emptySet<String>() to emptySet()
+    }
+}
+
+/** host 按后缀匹配域名集合（和 isAdUrl 的匹配语义一致，走 HashSet 查后缀，量大也不慢）。 */
+private fun hostInDomainSet(host: String, set: Set<String>): Boolean {
+    var h = host.lowercase()
+    while (true) {
+        if (h in set) return true
+        val dot = h.indexOf('.')
+        if (dot < 0) return false
+        h = h.substring(dot + 1)
+    }
+}
+
+private fun hostOf(url: String): String? = try {
+    Uri.parse(url).host?.lowercase()
+} catch (_: Exception) {
+    null
+}
+
+/** 下载信息存取：PREF_FILTER_META，一个 JSON 对象，id -> {"c": 规则数, "s": 大小, "u": 更新时间}。 */
+private fun loadFilterMeta(prefs: SharedPreferences): Map<String, FilterMeta> {
+    val raw = prefs.getString(PREF_FILTER_META, "") ?: return emptyMap()
+    if (raw.isBlank()) return emptyMap()
+    return try {
+        val obj = JSONObject(raw)
+        val out = mutableMapOf<String, FilterMeta>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val m = obj.optJSONObject(k) ?: continue
+            out[k] = FilterMeta(count = m.optInt("c"), sizeBytes = m.optLong("s"), updatedMillis = m.optLong("u"))
+        }
+        out
+    } catch (_: Exception) {
+        emptyMap()
+    }
+}
+
+private fun saveFilterMeta(prefs: SharedPreferences, meta: Map<String, FilterMeta>) {
+    val obj = JSONObject()
+    for ((k, v) in meta) {
+        obj.put(k, JSONObject().put("c", v.count).put("s", v.sizeBytes).put("u", v.updatedMillis))
+    }
+    prefs.edit().putString(PREF_FILTER_META, obj.toString()).apply()
+}
+
+/** 网站白名单（item 40）：一行一个域名；白名单里的站不拦截。 */
+private fun loadWhitelist(prefs: SharedPreferences): List<String> {
+    val raw = prefs.getString(PREF_WHITELIST, "") ?: return emptyList()
+    return raw.lines().map { it.trim().lowercase() }
+        .filter { it.isNotEmpty() && isValidDomain(it) }.distinct()
+}
+
+private fun saveWhitelist(prefs: SharedPreferences, list: List<String>) {
+    prefs.edit().putString(PREF_WHITELIST, list.joinToString("\n")).apply()
+}
+
+private fun isWhitelisted(url: String, prefs: SharedPreferences): Boolean {
+    val host = hostOf(url) ?: return false
+    val list = loadWhitelist(prefs)
+    if (list.isEmpty()) return false
+    return list.any { host == it || host.endsWith(".$it") }
+}
+
+/** 自定义源存取（item 40）：PREF_CUSTOM_SOURCES，JSON 数组，每项 {"id", "n": 名称, "u": 地址, "e": 开关}。 */
+private fun loadCustomSources(prefs: SharedPreferences): List<CustomFilterSource> {
+    val raw = prefs.getString(PREF_CUSTOM_SOURCES, "") ?: return emptyList()
+    if (raw.isBlank()) return emptyList()
+    return try {
+        val arr = JSONArray(raw)
+        (0 until arr.length()).mapNotNull { i ->
+            val obj = arr.optJSONObject(i) ?: return@mapNotNull null
+            val id = obj.optString("id").trim()
+            val name = obj.optString("n").trim()
+            val url = obj.optString("u").trim()
+            if (id.isBlank() || name.isBlank() || url.isBlank()) return@mapNotNull null
+            CustomFilterSource(id = id, name = name, url = url, enabled = obj.optBoolean("e", false))
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
+private fun saveCustomSources(prefs: SharedPreferences, list: List<CustomFilterSource>) {
+    val arr = JSONArray()
+    for (s in list) {
+        arr.put(JSONObject().put("id", s.id).put("n", s.name).put("u", s.url).put("e", s.enabled))
+    }
+    prefs.edit().putString(PREF_CUSTOM_SOURCES, arr.toString()).apply()
+}
+
+/**
+ * 下载一组过滤器列表到缓存文件（item 40）：后台线程跑，流式复制不整段进内存；
+ * 下完解析出域名数，回调 (ok, domainCount, sizeBytes) 在下载线程执行，调用方自己
+ * post 回主线程。失败留旧缓存（不删目标文件）；一个域名都没解析出来也当失败。
+ */
+private fun downloadFilterList(
+    context: Context,
+    id: String,
+    url: String,
+    onDone: (ok: Boolean, domainCount: Int, sizeBytes: Long) -> Unit
+) {
+    Thread {
+        var ok = false
+        var count = 0
+        var size = 0L
+        try {
+            val conn = URL(url).openConnection() as HttpURLConnection
+            conn.connectTimeout = 15000
+            conn.readTimeout = 120000
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+            )
+            if (conn.responseCode != HttpURLConnection.HTTP_OK) {
+                throw java.io.IOException("HTTP ${conn.responseCode}")
+            }
+            val dir = filterCacheDir(context)
+            val tmp = File(dir, "$id.tmp")
+            val target = File(dir, "$id.txt")
+            conn.inputStream.use { input ->
+                FileOutputStream(tmp).use { output ->
+                    val buf = ByteArray(8192)
+                    var n: Int
+                    while (input.read(buf).also { n = it } != -1) output.write(buf, 0, n)
+                }
+            }
+            size = tmp.length()
+            val (parsedBlocked, parsedExceptions) = parseFilterFile(tmp)
+            count = parsedBlocked.size + parsedExceptions.size
+            if (count == 0) throw java.io.IOException("no domains parsed")
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+            ok = true
+        } catch (_: Exception) {
+            ok = false
+        }
+        onDone(ok, count, size)
+    }.start()
+}
+
+/**
+ * 从 prefs 和缓存文件重建拦截域名集合（启动时 + 开关/更新后调；调用方放后台线程）。
+ * 内置的约 67 个中文广告域名（AD_DOMAINS）是常驻基线，不走这里，由 isAdUrl 直接查。
+ */
+private fun rebuildFilterDomains(context: Context, prefs: SharedPreferences): Pair<Set<String>, Set<String>> {
+    val blocked = mutableSetOf<String>()
+    val exceptions = mutableSetOf<String>()
+    for (def in BUILTIN_FILTER_SOURCES) {
+        if (!isFilterEnabled(prefs, def)) continue
+        val (b, e) = parseFilterFile(filterCacheFile(context, def.id))
+        blocked.addAll(b)
+        exceptions.addAll(e)
+    }
+    for (src in loadCustomSources(prefs)) {
+        if (!src.enabled) continue
+        val (b, e) = parseFilterFile(filterCacheFile(context, src.id))
+        blocked.addAll(b)
+        exceptions.addAll(e)
+    }
+    return blocked to exceptions
+}
+
+/** 卡片右下角的数量（AdAway 的样子）：域名数四舍五入到 k，如 80608 显示 81k hosts；不足 1k 显示具体数字。 */
+private fun formatHostsCount(count: Int): String {
+    return if (count >= 1000) "${(count + 500) / 1000}k hosts" else "$count hosts"
+}
+
+private fun formatFilterTime(millis: Long): String {
+    if (millis <= 0) return "未知"
+    return try {
+        SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(millis))
+    } catch (_: Exception) {
+        "未知"
+    }
 }
 
 /** 内置起始页：首次打开没有上次网址时加载，背景/文字色跟随当前主题（item 35）。 */
@@ -820,7 +1219,10 @@ fun BrowserTab(
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("mdm_settings", Context.MODE_PRIVATE) }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    // 地址栏回车提交时收起键盘（item 40：搜索按钮去掉后，键盘确认键是唯一的提交入口）。
+    val keyboardController = LocalSoftwareKeyboardController.current
     var adBlockEnabled by remember { mutableStateOf(prefs.getBoolean(PREF_ADBLOCK, true)) }
+    var overlayEnabled by remember { mutableStateOf(prefs.getBoolean(PREF_OVERLAY_BLOCK, true)) }
     var blockedCount by remember { mutableIntStateOf(0) }
     var showPicker by remember { mutableStateOf(false) }
     var segmentsExpanded by remember { mutableStateOf(false) }
@@ -828,6 +1230,21 @@ fun BrowserTab(
     var customFilterText by remember { mutableStateOf(prefs.getString(PREF_CUSTOM_FILTERS, "") ?: "") }
     var customRuleCount by remember { mutableIntStateOf(parseCustomFilters(customFilterText).size) }
     var showBookmarks by remember { mutableStateOf(false) }
+    // 广告过滤设置页（item 40）：列表开关/下载信息/自定义源/白名单的状态都放这里。
+    var showFilterSettings by remember { mutableStateOf(false) }
+    var showAddSourceDialog by remember { mutableStateOf(false) }
+    var filterEnabled by remember {
+        mutableStateOf(BUILTIN_FILTER_SOURCES.associate { it.id to isFilterEnabled(prefs, it) })
+    }
+    var customSources by remember { mutableStateOf(loadCustomSources(prefs)) }
+    var filterMeta by remember { mutableStateOf(loadFilterMeta(prefs)) }
+    var filterUpdating by remember { mutableStateOf(false) }
+    var whitelist by remember { mutableStateOf(loadWhitelist(prefs)) }
+    var whitelistDraft by remember { mutableStateOf("") }
+    var newSourceName by remember { mutableStateOf("") }
+    var newSourceUrl by remember { mutableStateOf("") }
+    // 下载列表解析出的拦截域名集合（只放内存；重建在后台线程做，写回走主线程）。
+    val filterSets = remember { FilterDomainSets() }
     var bookmarks by remember { mutableStateOf(loadBookmarks(prefs)) }
     // 主题色：工具栏底色、WebView 背景、起始页配色都跟随当前主题（item 35）。
     val toolbarSurface = MaterialTheme.colorScheme.surface
@@ -843,10 +1260,29 @@ fun BrowserTab(
     // 手机后退键：当前标签的 WebView 能后退时先在 WebView 内后退，否则走系统默认（item 35）。
     BackHandler(enabled = activeTab.canGoBack) { activeTab.webView?.goBack() }
 
-    /** 这个 URL 是否该拦（内置清单 + 自定义过滤器；只在去广告开关开着时）。 */
+    // 首次进浏览器时从缓存文件重建下载列表的域名集合（item 40；后台线程做，
+    // StevenBlack 解析要一阵子，别堵主线程；没下过的组没有缓存文件，直接跳过）。
+    LaunchedEffect(Unit) {
+        Thread {
+            val (blocked, exceptions) = rebuildFilterDomains(context, prefs)
+            mainHandler.post {
+                filterSets.blocked = blocked
+                filterSets.exceptions = exceptions
+            }
+        }.start()
+    }
+
+    /** 这个 URL 是否该拦（内置基线 + 下载的列表 + 自定义过滤器；只在去广告开关开着时）。 */
     fun shouldBlockUrl(url: String): Boolean {
         if (!prefs.getBoolean(PREF_ADBLOCK, true)) return false
+        // 白名单优先：白名单里的站不拦截。
+        if (isWhitelisted(url, prefs)) return false
+        val host = hostOf(url) ?: return false
+        // 放行例外优先于拦截（ABP 的 @@ 规则）。
+        if (hostInDomainSet(host, filterSets.exceptions)) return false
+        // 内置基线（约 67 个中文广告域名）一直生效。
         if (isAdUrl(url)) return true
+        if (hostInDomainSet(host, filterSets.blocked)) return true
         return isCustomBlocked(url, prefs)
     }
 
@@ -938,11 +1374,11 @@ fun BrowserTab(
                 }
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-                    // 新页面开始：复位 per-load 注入标志；去广告开着时先试注一次遮罩脚本。
+                    // 新页面开始：复位 per-load 注入标志；去广告总开关和遮罩开关都开着时先试注一次遮罩脚本。
                     // 注意：这次试注不置位——跨页跳转时它可能丢在旧页面的 JS 上下文里，
                     // 真正起作用的是 onPageFinished 那一次（见下面）。
                     tab.overlayInjected = false
-                    if (prefs.getBoolean(PREF_ADBLOCK, true)) {
+                    if (prefs.getBoolean(PREF_ADBLOCK, true) && prefs.getBoolean(PREF_OVERLAY_BLOCK, true)) {
                         view?.evaluateJavascript(OVERLAY_BLOCK_JS, null)
                     }
                     // 起始页是 about:blank，不写进地址栏和上次网址。
@@ -966,7 +1402,7 @@ fun BrowserTab(
                     view?.evaluateJavascript(HOOK_JS, null)
                     // 遮罩脚本本页还没注过就补注一次（per-load 标志，注完置位；
                     // onPageFinished 可能因 iframe 多次回调，标志防重复）。
-                    if (prefs.getBoolean(PREF_ADBLOCK, true) && !tab.overlayInjected) {
+                    if (prefs.getBoolean(PREF_ADBLOCK, true) && prefs.getBoolean(PREF_OVERLAY_BLOCK, true) && !tab.overlayInjected) {
                         tab.overlayInjected = true
                         view?.evaluateJavascript(OVERLAY_BLOCK_JS, null)
                     }
@@ -1176,6 +1612,185 @@ fun BrowserTab(
         Toast.makeText(context, if (isBookmarked) "已取消收藏" else "已收藏", Toast.LENGTH_SHORT).show()
     }
 
+    /** 重建拦截域名集合并写回内存（item 40；解析在后台线程做，写回走主线程）。 */
+    fun rebuildFilterSets() {
+        Thread {
+            val (blocked, exceptions) = rebuildFilterDomains(context, prefs)
+            mainHandler.post {
+                filterSets.blocked = blocked
+                filterSets.exceptions = exceptions
+            }
+        }.start()
+    }
+
+    /** 开/关一组内置过滤器（item 40）：没下载过的先下载，成功才开，失败留关并 Toast。 */
+    fun toggleBuiltinGroup(def: FilterSourceDef, enable: Boolean) {
+        if (!enable) {
+            setFilterEnabled(prefs, def.id, false)
+            filterEnabled = filterEnabled + (def.id to false)
+            rebuildFilterSets()
+            return
+        }
+        if (filterCacheFile(context, def.id).exists()) {
+            setFilterEnabled(prefs, def.id, true)
+            filterEnabled = filterEnabled + (def.id to true)
+            rebuildFilterSets()
+            return
+        }
+        filterUpdating = true
+        downloadFilterList(context, def.id, def.url) { ok, count, size ->
+            mainHandler.post {
+                filterUpdating = false
+                if (ok) {
+                    val updated = filterMeta + (def.id to FilterMeta(count, size, System.currentTimeMillis()))
+                    filterMeta = updated
+                    saveFilterMeta(prefs, updated)
+                    setFilterEnabled(prefs, def.id, true)
+                    filterEnabled = filterEnabled + (def.id to true)
+                    rebuildFilterSets()
+                    Toast.makeText(context, "${def.name}：已下载 $count 条规则", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "${def.name} 下载失败，请检查网络后重试", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    /** 开/关自定义源（item 40）：没下载过的先下载，成功才开，失败留关并 Toast。 */
+    fun toggleCustomSource(src: CustomFilterSource, enable: Boolean) {
+        if (!enable) {
+            val updated = customSources.map { if (it.id == src.id) it.copy(enabled = false) else it }
+            customSources = updated
+            saveCustomSources(prefs, updated)
+            rebuildFilterSets()
+            return
+        }
+        if (filterCacheFile(context, src.id).exists()) {
+            val updated = customSources.map { if (it.id == src.id) it.copy(enabled = true) else it }
+            customSources = updated
+            saveCustomSources(prefs, updated)
+            rebuildFilterSets()
+            return
+        }
+        filterUpdating = true
+        downloadFilterList(context, src.id, src.url) { ok, count, size ->
+            mainHandler.post {
+                filterUpdating = false
+                if (ok) {
+                    val withMeta = filterMeta + (src.id to FilterMeta(count, size, System.currentTimeMillis()))
+                    filterMeta = withMeta
+                    saveFilterMeta(prefs, withMeta)
+                    val updated = customSources.map { if (it.id == src.id) it.copy(enabled = true) else it }
+                    customSources = updated
+                    saveCustomSources(prefs, updated)
+                    rebuildFilterSets()
+                    Toast.makeText(context, "${src.name}：已下载 $count 条规则", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "${src.name} 下载失败，请检查网络后重试", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    /** 删除自定义源（item 40）：缓存文件一起删，下载信息也清掉。 */
+    fun deleteCustomSource(src: CustomFilterSource) {
+        filterCacheFile(context, src.id).delete()
+        val updated = customSources.filter { it.id != src.id }
+        customSources = updated
+        saveCustomSources(prefs, updated)
+        val metaUpdated = filterMeta - src.id
+        filterMeta = metaUpdated
+        saveFilterMeta(prefs, metaUpdated)
+        rebuildFilterSets()
+        Toast.makeText(context, "已删除 ${src.name}", Toast.LENGTH_SHORT).show()
+    }
+
+    /** “更新过滤器”（item 40）：下载所有已开的内置组 + 已开的自定义组；失败的组留旧缓存。 */
+    fun updateAllFilters() {
+        val targets = mutableListOf<Pair<String, String>>() // (id, url)
+        for (def in BUILTIN_FILTER_SOURCES) {
+            if (filterEnabled[def.id] == true) targets.add(def.id to def.url)
+        }
+        for (src in customSources) {
+            if (src.enabled) targets.add(src.id to src.url)
+        }
+        if (targets.isEmpty()) {
+            Toast.makeText(context, "没有已开启的在线过滤器", Toast.LENGTH_SHORT).show()
+            return
+        }
+        filterUpdating = true
+        var remaining = targets.size
+        var okCount = 0
+        val newMeta = filterMeta.toMutableMap()
+        for ((id, url) in targets) {
+            downloadFilterList(context, id, url) { ok, count, size ->
+                mainHandler.post {
+                    if (ok) {
+                        okCount++
+                        newMeta[id] = FilterMeta(count, size, System.currentTimeMillis())
+                    }
+                    remaining--
+                    if (remaining == 0) {
+                        filterUpdating = false
+                        filterMeta = newMeta.toMap()
+                        saveFilterMeta(prefs, newMeta)
+                        rebuildFilterSets()
+                        Toast.makeText(
+                            context,
+                            if (okCount == targets.size) "过滤器已全部更新"
+                            else "已更新 $okCount/${targets.size} 组，失败的组保留旧缓存",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+        }
+    }
+
+    /** 添加自定义源（item 40）：校验地址，保存后立即在后台下载一次，成功就启用。 */
+    fun addCustomSource(name: String, url: String) {
+        val trimmedUrl = url.trim()
+        if (!trimmedUrl.startsWith("http://") && !trimmedUrl.startsWith("https://")) {
+            Toast.makeText(context, "地址必须是 http:// 或 https:// 开头", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            URL(trimmedUrl)
+        } catch (_: Exception) {
+            Toast.makeText(context, "地址格式不对", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val id = "custom" + System.currentTimeMillis()
+        val src = CustomFilterSource(
+            id = id,
+            name = name.trim().ifBlank { trimmedUrl },
+            url = trimmedUrl,
+            enabled = false
+        )
+        val updated = customSources + src
+        customSources = updated
+        saveCustomSources(prefs, updated)
+        showAddSourceDialog = false
+        filterUpdating = true
+        downloadFilterList(context, id, trimmedUrl) { ok, count, size ->
+            mainHandler.post {
+                filterUpdating = false
+                if (ok) {
+                    val withMeta = filterMeta + (id to FilterMeta(count, size, System.currentTimeMillis()))
+                    filterMeta = withMeta
+                    saveFilterMeta(prefs, withMeta)
+                    val enabled = customSources.map { if (it.id == id) it.copy(enabled = true) else it }
+                    customSources = enabled
+                    saveCustomSources(prefs, enabled)
+                    rebuildFilterSets()
+                    Toast.makeText(context, "${src.name}：已下载 $count 条规则", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "${src.name} 下载失败，已保存但未启用", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
         // 标签条（item 36）：横向滚动，标题 + 关闭 ×；+ 号固定在最右，开新标签。
         Row(
@@ -1251,7 +1866,10 @@ fun BrowserTab(
                 placeholder = { Text("输入网址，如 https://example.com") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                keyboardActions = KeyboardActions(onGo = { goTo(activeTab.urlInput) }),
+                keyboardActions = KeyboardActions(onGo = {
+                    goTo(activeTab.urlInput)
+                    keyboardController?.hide()
+                }),
                 modifier = Modifier.weight(1f)
             )
             IconButton(onClick = { toggleBookmark() }) {
@@ -1262,49 +1880,25 @@ fun BrowserTab(
                     else MaterialTheme.colorScheme.onSurface
                 )
             }
-            IconButton(onClick = { goTo(activeTab.urlInput) }) {
-                Icon(Icons.Rounded.Search, contentDescription = "前往")
-            }
         }
+        // 工具栏第二行（item 40）：只剩过滤器/书签/扫描本页 + 右边“发现 N 个”；
+        // “去广告”开关和“已拦截 N”搬进过滤器设置页了，不再占工具栏位置。
         Row(
             modifier = Modifier.fillMaxWidth().background(toolbarSurface)
                 .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("去广告", style = MaterialTheme.typography.bodyMedium)
-            Switch(
-                checked = adBlockEnabled,
-                onCheckedChange = {
-                    adBlockEnabled = it
-                    prefs.edit().putBoolean(PREF_ADBLOCK, it).apply()
-                    // javaScriptCanOpenWindowsAutomatically 恒为 true（item 35）：
-                    // 必须是 true，onCreateWindow 才会被回调，放行与否由它里面定；
-                    // 之前这里随开关关掉它，播放器靠 window.open 开新窗口的做法会被静默拦死。
-                }
-            )
-            if (blockedCount > 0) {
-                Text(
-                    "已拦截 $blockedCount",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            TextButton(onClick = { showFilterSettings = true }) {
+                Text(if (customRuleCount > 0) "过滤器（$customRuleCount）" else "过滤器")
             }
-            Row(
-                modifier = Modifier.weight(1f),
-                horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                TextButton(onClick = { showFilterDialog = true }) {
-                    Text(if (customRuleCount > 0) "过滤器（$customRuleCount）" else "过滤器")
-                }
-                TextButton(onClick = { showBookmarks = true }) { Text("书签") }
-                TextButton(onClick = { runScan() }) { Text("扫描本页") }
-                TextButton(
-                    enabled = activeTab.foundUrls.isNotEmpty(),
-                    onClick = { showPicker = true }
-                ) { Text("发现 ${activeTab.foundUrls.size} 个") }
-            }
+            TextButton(onClick = { showBookmarks = true }) { Text("书签") }
+            TextButton(onClick = { runScan() }) { Text("扫描本页") }
+            Spacer(modifier = Modifier.weight(1f))
+            TextButton(
+                enabled = activeTab.foundUrls.isNotEmpty(),
+                onClick = { showPicker = true }
+            ) { Text("发现 ${activeTab.foundUrls.size} 个", maxLines = 1) }
         }
         if (activeTab.progress in 1..99) {
             LinearProgressIndicator(
@@ -1397,6 +1991,307 @@ fun BrowserTab(
                     activeTab.foundUrls.clear()
                     activeTab.foundSet.clear()
                 }) { Text("清空") }
+            }
+        )
+    }
+
+    if (showFilterSettings) {
+        // 广告过滤设置页（item 40，AdAway 卡片样式）：总开关 + 已拦截数 + 来源卡片
+        // + 更新 + 自定义源 + 白名单。手动过滤器编辑器（showFilterDialog）从这里进。
+        AlertDialog(
+            onDismissRequest = { showFilterSettings = false },
+            title = { Text("广告过滤") },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 520.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    // 总开关 + 已拦截数（从工具栏搬进来）。
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("去广告", style = MaterialTheme.typography.bodyMedium)
+                        Switch(
+                            checked = adBlockEnabled,
+                            onCheckedChange = {
+                                adBlockEnabled = it
+                                prefs.edit().putBoolean(PREF_ADBLOCK, it).apply()
+                                // javaScriptCanOpenWindowsAutomatically 恒为 true（item 35）：
+                                // 必须是 true，onCreateWindow 才会被回调，放行与否由它里面定。
+                            }
+                        )
+                        Spacer(modifier = Modifier.weight(1f))
+                        Text(
+                            "已拦截 $blockedCount",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    // 隐形广告遮罩拦截（adblock-overlay）单独开关：只管遮罩这一项，
+                    // 总开关关了就不注；改完下次加载页面时起作用，不用重启。
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "隐形广告遮罩拦截（adblock-overlay）",
+                                modifier = Modifier.weight(1f),
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            Switch(
+                                checked = overlayEnabled,
+                                onCheckedChange = {
+                                    overlayEnabled = it
+                                    prefs.edit().putBoolean(PREF_OVERLAY_BLOCK, it).apply()
+                                }
+                            )
+                        }
+                        Text(
+                            "拦页面上透明的广告遮罩和点击劫持。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Text("过滤器来源", style = MaterialTheme.typography.titleSmall)
+                    // 内置 6 组：每组一个卡片（复选框、名称、地址小字、更新状态、右下角数量）。
+                    for (def in BUILTIN_FILTER_SOURCES) {
+                        val meta = filterMeta[def.id]
+                        val enabled = filterEnabled[def.id] == true
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(
+                                        checked = enabled,
+                                        onCheckedChange = { toggleBuiltinGroup(def, it) }
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(def.name, style = MaterialTheme.typography.bodyMedium)
+                                        Text(
+                                            def.url,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        if (meta != null) "无需更新，最后更新于 ${formatFilterTime(meta.updatedMillis)}"
+                                        else "未下载",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Spacer(modifier = Modifier.weight(1f))
+                                    if (meta != null) {
+                                        Text(
+                                            formatHostsCount(meta.count),
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // 自定义源：同样卡片，右边多一个删除。
+                    for (src in customSources) {
+                        val meta = filterMeta[src.id]
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(
+                                        checked = src.enabled,
+                                        onCheckedChange = { toggleCustomSource(src, it) }
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(src.name, style = MaterialTheme.typography.bodyMedium)
+                                        Text(
+                                            src.url,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { deleteCustomSource(src) },
+                                        modifier = Modifier.size(24.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Delete,
+                                            contentDescription = "删除来源",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        if (meta != null) "无需更新，最后更新于 ${formatFilterTime(meta.updatedMillis)}"
+                                        else "未下载",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Spacer(modifier = Modifier.weight(1f))
+                                    if (meta != null) {
+                                        Text(
+                                            formatHostsCount(meta.count),
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // 手动过滤器：设置页里的单独入口，点进去是原来的逐行编辑框（不是主界面）。
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("手动过滤器", style = MaterialTheme.typography.bodyMedium)
+                        Spacer(modifier = Modifier.weight(1f))
+                        Text(
+                            "规则 $customRuleCount 条",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        TextButton(onClick = { showFilterDialog = true }) { Text("编辑") }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        TextButton(
+                            enabled = !filterUpdating,
+                            onClick = { updateAllFilters() }
+                        ) { Text(if (filterUpdating) "正在更新…" else "更新过滤器") }
+                        TextButton(onClick = {
+                            newSourceName = ""
+                            newSourceUrl = ""
+                            showAddSourceDialog = true
+                        }) { Text("添加过滤器源") }
+                    }
+                    Text("网站白名单", style = MaterialTheme.typography.titleSmall)
+                    if (whitelist.isEmpty()) {
+                        Text(
+                            "白名单里的站不拦截",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    for (domain in whitelist) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                domain,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            IconButton(
+                                onClick = {
+                                    val updated = whitelist.filter { it != domain }
+                                    whitelist = updated
+                                    saveWhitelist(prefs, updated)
+                                },
+                                modifier = Modifier.size(24.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Delete,
+                                    contentDescription = "删除白名单",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = whitelistDraft,
+                            onValueChange = { whitelistDraft = it },
+                            placeholder = { Text("输入域名，如 example.com") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = {
+                            val domain = whitelistDraft.trim().lowercase()
+                            if (!isValidDomain(domain)) {
+                                Toast.makeText(context, "域名格式不对", Toast.LENGTH_SHORT).show()
+                                return@TextButton
+                            }
+                            if (domain in whitelist) {
+                                Toast.makeText(context, "已经在白名单里", Toast.LENGTH_SHORT).show()
+                                return@TextButton
+                            }
+                            val updated = whitelist + domain
+                            whitelist = updated
+                            saveWhitelist(prefs, updated)
+                            whitelistDraft = ""
+                        }) { Text("添加") }
+                    }
+                    Text(
+                        "只按域名拦截，不隐藏页面元素；列表缓存在本地，更新需要联网，失败时保留旧的。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showFilterSettings = false }) { Text("关闭") }
+            }
+        )
+    }
+
+    if (showAddSourceDialog) {
+        // 添加过滤器源（item 40）：名称 + 地址，保存后立即在后台下载一次。
+        AlertDialog(
+            onDismissRequest = { showAddSourceDialog = false },
+            title = { Text("添加过滤器源") },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = newSourceName,
+                        onValueChange = { newSourceName = it },
+                        placeholder = { Text("名称，如：我的 hosts") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = newSourceUrl,
+                        onValueChange = { newSourceUrl = it },
+                        placeholder = { Text("列表地址，如 https://example.com/hosts.txt") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        "只支持 hosts 和 ABP 域名规则（||域名^）；按域名拦截，不隐藏页面元素。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { addCustomSource(newSourceName, newSourceUrl) }) { Text("添加并下载") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddSourceDialog = false }) { Text("取消") }
             }
         )
     }
