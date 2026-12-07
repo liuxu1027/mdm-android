@@ -254,6 +254,8 @@ async fn get_torrent_session(
     *guard = Some(Arc::clone(&session));
     // 会话刚建好就对账一次：清掉以前删除失败攒下的孤儿 torrent。
     reconcile_torrent_orphans(&session, tasks, hashes).await;
+    // 再对一轮已完成的：文件已经不在的已完成 torrent 也摘掉，否则会话恢复它时会重新下载。
+    reconcile_completed_torrents(&session, tasks).await;
     Ok(session)
 }
 
@@ -296,6 +298,48 @@ async fn reconcile_torrent_orphans(
             log::info!("[BT] 对账：清掉孤儿 torrent {hash}");
             if let Err(e) = session.remove(&hash, false).await {
                 log::warn!("[BT] 对账清理 {hash} 失败: {e}");
+            }
+        }
+    }
+}
+
+/// 会话刚建好时对账（之二）：已完成的 torrent 任务，如果下载内容已经不在了
+/// （用户在外面删了文件），就把 torrent 从会话里摘掉——不然会话恢复它时会
+/// 发现缺片，悄悄重新下载，列表里却还是"已完成"。
+/// 只处理能明确对应到"已完成任务"的 hash；hash 解析不出来的任务跳过（不动），
+/// 不像孤儿对账那样整轮跳过。文件还在的已完成任务不动（继续做种）。
+async fn reconcile_completed_torrents(session: &Arc<Torrents>, tasks: &TaskMap) {
+    let session_hashes: HashSet<String> = session
+        .hashes()
+        .iter()
+        .map(|h| h.to_ascii_lowercase())
+        .collect();
+    if session_hashes.is_empty() {
+        return;
+    }
+    if let Ok(map) = tasks.lock() {
+        for task in map.values() {
+            if task.state != DownloadState::Completed {
+                continue;
+            }
+            let hash_opt = match task.kind {
+                DownloadKind::TorrentMagnet => magnet_info_hash(&task.source_url),
+                DownloadKind::TorrentFile => torrent_file_info_hash(&task.source_url),
+                _ => continue,
+            };
+            let Some(hash) = hash_opt else { continue };
+            if !session_hashes.contains(&hash.to_ascii_lowercase()) {
+                continue;
+            }
+            if std::path::Path::new(&task.save_path).exists() {
+                continue;
+            }
+            log::info!(
+                "[BT] 对账：已完成任务 {} 的文件已不在，摘掉会话里的 torrent {hash}",
+                task.id
+            );
+            if let Err(e) = session.remove(&hash, false).await {
+                log::warn!("[BT] 对账摘掉 {hash} 失败: {e}");
             }
         }
     }
@@ -1806,6 +1850,15 @@ impl DownloadEngine {
                         }
                         if matches!(terminal, Some(DownloadState::Completed | DownloadState::Failed))
                         {
+                            // 下完了就把 torrent 从会话里摘掉（只摘会话，文件留着）：
+                            // 不然它还留在会话持久化里，下次会话启动时发现文件被人在外面删了，
+                            // 就会当成缺片重新下载——列表里还是"已完成"，文件却悄悄回来了。
+                            // 只处理 Completed：Failed 的留着，方便用户点继续重试。
+                            if terminal == Some(DownloadState::Completed) {
+                                if let Err(e) = session.remove(&hash, false).await {
+                                    log::warn!("[BT] 下完摘掉会话失败 {hash}: {e}");
+                                }
+                            }
                             break;
                         }
                         // Task deleted from the list: stop polling.

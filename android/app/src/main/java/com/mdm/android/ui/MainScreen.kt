@@ -274,8 +274,8 @@ private fun MainScreenContent(viewModel: MainViewModel) {
     }
 
     // 自动关闭（下完就关，等 5 秒）：只要有一个任务刚从“没下完”变成“已完成”，
-    // 且此刻没有下载中/排队/暂停/失败的任务，等 5 秒确认没新任务，再退出。
-    // 打开应用时列表里本来就全是已完成的老任务，不会误触发；暂停/失败的任务算“还有任务”，不触发。
+    // 且此刻没有下载中/排队的任务，等 5 秒确认没新任务，再退出。
+    // 打开应用时列表里本来就全是已完成的老任务，不会误触发；暂停/失败的任务不算“还有任务”，不挡退出。
     // 注意：不能用“见过下载中”来触发——下载太快、界面还没看到下载中就下完了，
     // 或者下完时应用不在前台，触发条件就丢了，而且再也不会补。
     var previousTaskStates by remember { mutableStateOf<Map<String, DownloadState>>(emptyMap()) }
@@ -290,9 +290,7 @@ private fun MainScreenContent(viewModel: MainViewModel) {
         previousTaskStates = currentStates
         val hasPending = tasks.any {
             it.state == DownloadState.DOWNLOADING ||
-                it.state == DownloadState.QUEUED ||
-                it.state == DownloadState.PAUSED ||
-                it.state == DownloadState.FAILED
+                it.state == DownloadState.QUEUED
         }
         if (hasPending) {
             pendingAutoClose = false
@@ -306,9 +304,7 @@ private fun MainScreenContent(viewModel: MainViewModel) {
             val current = viewModel.tasks.value
             val stillClear = current.none {
                 it.state == DownloadState.DOWNLOADING ||
-                    it.state == DownloadState.QUEUED ||
-                    it.state == DownloadState.PAUSED ||
-                    it.state == DownloadState.FAILED
+                    it.state == DownloadState.QUEUED
             }
             if (stillClear) doExit()
             pendingAutoClose = false
