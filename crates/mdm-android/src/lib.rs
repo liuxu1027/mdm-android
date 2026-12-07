@@ -317,30 +317,36 @@ async fn reconcile_completed_torrents(session: &Arc<Torrents>, tasks: &TaskMap) 
     if session_hashes.is_empty() {
         return;
     }
-    if let Ok(map) = tasks.lock() {
-        for task in map.values() {
-            if task.state != DownloadState::Completed {
-                continue;
-            }
-            let hash_opt = match task.kind {
-                DownloadKind::TorrentMagnet => magnet_info_hash(&task.source_url),
-                DownloadKind::TorrentFile => torrent_file_info_hash(&task.source_url),
-                _ => continue,
-            };
-            let Some(hash) = hash_opt else { continue };
-            if !session_hashes.contains(&hash.to_ascii_lowercase()) {
-                continue;
-            }
-            if std::path::Path::new(&task.save_path).exists() {
-                continue;
-            }
-            log::info!(
-                "[BT] 对账：已完成任务 {} 的文件已不在，摘掉会话里的 torrent {hash}",
-                task.id
-            );
-            if let Err(e) = session.remove(&hash, false).await {
-                log::warn!("[BT] 对账摘掉 {hash} 失败: {e}");
-            }
+    // 锁里只收集要摘掉的 (任务 id, hash)，不 await：std::sync::MutexGuard
+    // 不是 Send，拿着它跨 await 会让整个 future 无法 spawn（构建 #158 失败）。
+    let to_remove: Vec<(String, String)> = if let Ok(map) = tasks.lock() {
+        map.values()
+            .filter(|task| task.state == DownloadState::Completed)
+            .filter_map(|task| {
+                let hash = match task.kind {
+                    DownloadKind::TorrentMagnet => magnet_info_hash(&task.source_url),
+                    DownloadKind::TorrentFile => torrent_file_info_hash(&task.source_url),
+                    _ => return None,
+                }?;
+                if !session_hashes.contains(&hash.to_ascii_lowercase()) {
+                    return None;
+                }
+                if std::path::Path::new(&task.save_path).exists() {
+                    return None;
+                }
+                Some((task.id.clone(), hash))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // 锁已释放，再逐个 await 摘掉。
+    for (id, hash) in to_remove {
+        log::info!(
+            "[BT] 对账：已完成任务 {id} 的文件已不在，摘掉会话里的 torrent {hash}"
+        );
+        if let Err(e) = session.remove(&hash, false).await {
+            log::warn!("[BT] 对账摘掉 {hash} 失败: {e}");
         }
     }
 }
