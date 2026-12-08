@@ -325,6 +325,23 @@ private fun isSegmentUrl(url: String): Boolean {
     return ext == "ts"
 }
 
+/** 外挂字幕（item 49）：独立的字幕文件，和视频分开下、存同名文件。 */
+private val SUBTITLE_EXTS = setOf("srt", "vtt")
+
+private fun isSubtitleUrl(url: String): Boolean {
+    val lower = url.lowercase()
+    val ext = lower.substringBefore('?').substringBefore('#').substringAfterLast('.', "")
+    return ext in SUBTITLE_EXTS
+}
+
+/** 视频链接（item 49 配对判断用）：播单和常见视频格式，分片不算。 */
+private fun isVideoUrl(url: String): Boolean {
+    val lower = url.lowercase()
+    if (".m3u8" in lower) return true
+    val ext = lower.substringBefore('?').substringBefore('#').substringAfterLast('.', "")
+    return ext in setOf("mp4", "m4v", "mkv", "webm", "mov", "avi", "flv")
+}
+
 private fun emptyResponse(): WebResourceResponse =
     WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
 
@@ -981,7 +998,7 @@ private val HOOK_JS = """
     if (window.__mdmHooked) return; window.__mdmHooked = true;
     function isMedia(u){
       if (!u) return false;
-      return /\.(m3u8|mp4|m4v|m4a|mp3|webm|mkv|mov|avi|flv|ts|aac|ogg|opus|wav)(\?|#|$)/i.test(u)
+      return /\.(m3u8|mp4|m4v|m4a|mp3|webm|mkv|mov|avi|flv|ts|aac|ogg|opus|wav|srt|vtt)(\?|#|$)/i.test(u)
         || u.indexOf('.m3u8') !== -1;
     }
     function report(u){
@@ -1210,11 +1227,11 @@ private val SCAN_JS = """
   document.querySelectorAll('a[href]').forEach(function(a){
     var h = a.getAttribute('href') || '';
     if (/^magnet:/i.test(h)) { push(h, '磁力'); return; }
-    if (/\.(mp4|m4v|m4a|mp3|webm|mkv|mov|avi|flv|apk|zip|rar|7z|pdf|epub|m3u8)(\?|#|$)/i.test(h)) {
+    if (/\.(mp4|m4v|m4a|mp3|webm|mkv|mov|avi|flv|apk|zip|rar|7z|pdf|epub|m3u8|srt|vtt)(\?|#|$)/i.test(h)) {
       try { push(new URL(h, location.href).href, '链接'); } catch (e) {}
     }
   });
-  document.querySelectorAll('video source, video, audio source, audio').forEach(function(el){
+  document.querySelectorAll('video source, video, audio source, audio, track').forEach(function(el){
     var s = el.getAttribute('src') || el.currentSrc || '';
     if (s) { try { push(new URL(s, location.href).href, '媒体'); } catch (e) {} }
   });
@@ -1224,7 +1241,7 @@ private val SCAN_JS = """
   try {
     performance.getEntriesByType('resource').forEach(function(e){
       var u = e.name || '';
-      if (/\.(m3u8|mp4|m4v|m4a|mp3|webm|mkv|mov|avi|flv|ts|aac|ogg|opus|wav)(\?|#|$)/i.test(u) || u.indexOf('.m3u8') !== -1) {
+      if (/\.(m3u8|mp4|m4v|m4a|mp3|webm|mkv|mov|avi|flv|ts|aac|ogg|opus|wav|srt|vtt)(\?|#|$)/i.test(u) || u.indexOf('.m3u8') !== -1) {
         try { push(new URL(u, location.href).href, '资源'); } catch (e2) {}
       }
     });
@@ -1413,7 +1430,22 @@ fun BrowserTab(
         fun finish(liveTitle: String?) {
             if (submitted) return
             submitted = true
-            onSubmitLink(url, resolveDownloadName(url, cdName, liveTitle ?: fallbackTitle))
+            val videoName = resolveDownloadName(url, cdName, liveTitle ?: fallbackTitle)
+            onSubmitLink(url, videoName)
+            // 成对字幕（item 49）：本页还嗅到字幕时，随视频一起下，存同名文件、放同一目录。
+            // 只给视频链接配对（字幕自己、分片、安装包等不配对）；同页第一个字幕就当是本视频的，
+            // 时间线以同页为准——不同视频的字幕不会出现在同一页上；扩展名跟源文件（.srt 就是 .srt）。
+            if (isVideoUrl(url)) {
+                val sub = tab.foundUrls.firstOrNull { isSubtitleUrl(it.url) }
+                if (sub != null && !sub.url.equals(url, ignoreCase = true)) {
+                    val subExt = sub.url.lowercase().substringBefore('?').substringBefore('#')
+                        .substringAfterLast('.', "srt")
+                    val base = videoName?.substringBeforeLast('.', "")
+                        ?.takeIf { it.isNotBlank() } ?: videoName
+                    val subName = if (base.isNullOrBlank()) null else "${base}.${subExt}"
+                    onSubmitLink(sub.url, subName)
+                }
+            }
         }
         if (webView == null) {
             finish(null)
@@ -1487,7 +1519,7 @@ fun BrowserTab(
                         mainHandler.post { blockedCount++ }
                         return emptyResponse()
                     }
-                    if (isMediaUrl(url)) {
+                    if (isMediaUrl(url) || isSubtitleUrl(url)) {
                         mainHandler.post { tab.addFound(url, "嗅探") { shouldBlockUrl(it) } }
                     }
                     return null
@@ -2047,7 +2079,8 @@ fun BrowserTab(
         val foundUrls = activeTab.foundUrls
         val playlists = foundUrls.filter { isPlaylistUrl(it.url) }
         val segments = foundUrls.filter { isSegmentUrl(it.url) }
-        val others = foundUrls.filter { !isPlaylistUrl(it.url) && !isSegmentUrl(it.url) }
+        val subtitles = foundUrls.filter { isSubtitleUrl(it.url) }
+        val others = foundUrls.filter { !isPlaylistUrl(it.url) && !isSegmentUrl(it.url) && !isSubtitleUrl(it.url) }
         AlertDialog(
             onDismissRequest = { showPicker = false },
             title = { Text("发现的链接（${foundUrls.size}）") },
@@ -2073,6 +2106,9 @@ fun BrowserTab(
                     }
                     items(playlists, key = { it.url }) { item ->
                         FoundLinkRow(item, "播放列表") { url -> submitDownload(url) }
+                    }
+                    items(subtitles, key = { it.url }) { item ->
+                        FoundLinkRow(item, "字幕") { url -> submitDownload(url) }
                     }
                     items(others, key = { it.url }) { item ->
                         FoundLinkRow(item, item.kind) { url -> submitDownload(url) }

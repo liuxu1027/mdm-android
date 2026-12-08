@@ -16,6 +16,7 @@ import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import androidx.core.content.ContextCompat
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.LinearEasing
@@ -308,6 +309,22 @@ private fun MainScreenContent(viewModel: MainViewModel) {
             }
             if (stillClear) doExit()
             pendingAutoClose = false
+        }
+    }
+
+    // 返回键退出（item 50）：没有下载中/排队的任务时，按返回彻底退出（停服务、不留后台）；
+    // 有任务在下/排队时弹确认框，和顶栏退出按钮同一口径；多选时先清选择。
+    // 浏览器标签自己的 BackHandler（WebView 后退）和各弹窗的返回处理后注册、优先，这里只接住剩下的返回。
+    val hasPendingDownload = tasks.any {
+        it.state == DownloadState.DOWNLOADING || it.state == DownloadState.QUEUED
+    }
+    BackHandler(enabled = !showAddDialog && !showSettings && !showStorageDialog && !showExitConfirm && selectedTaskId == null && pendingRemoveId == null) {
+        if (selectedTaskIds.isNotEmpty()) {
+            selectedTaskIds = emptySet()
+        } else if (hasPendingDownload) {
+            showExitConfirm = true
+        } else {
+            doExit()
         }
     }
 
