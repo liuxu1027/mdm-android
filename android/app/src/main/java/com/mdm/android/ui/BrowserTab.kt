@@ -1185,41 +1185,70 @@ private val CLICK_GUARD_JS = """
       };
     } catch (e) {}
 
-    // 隐藏常见顶部/底部广告横幅；仅处理带广告语义标记的节点，避免误删影视内容。
+    // 识别横幅广告：既检查广告语义标记，也检查页面顶部/底部的大幅横向图片或 iframe。
+    // 很多站点把广告包装成普通 img/a/div，不带 ad、banner 等 class，因此不能只依赖命名。
     function hideAdBanners(root) {
       try {
         root = root || document;
-        var selector = 'iframe, [id*="ad" i], [class*="ad" i], [id*="banner" i], [class*="banner" i], [data-ad], [aria-label*="广告"]';
+        var selector = 'iframe, img, [style*="background-image"], [id*="ad" i], [class*="ad" i], [id*="banner" i], [class*="banner" i], [data-ad], [aria-label*="广告"]';
         var nodes = [];
         if (root.nodeType === 1) nodes.push(root);
         if (root.querySelectorAll) {
           var found = root.querySelectorAll(selector);
-          for (var i = 0; i < found.length && i < 1000; i++) nodes.push(found[i]);
+          for (var i = 0; i < found.length && i < 1600; i++) nodes.push(found[i]);
         }
+        var vw = Math.max(document.documentElement.clientWidth, window.innerWidth || 0);
+        var vh = Math.max(document.documentElement.clientHeight, window.innerHeight || 0);
+        if (!vw || !vh) return;
+
         nodes.forEach(function (el) {
-          if (!el || el.hasAttribute('data-mdm-allow-click')) return;
+          if (!el || el.hasAttribute('data-mdm-allow-click') || el.closest('[data-mdm-allow-click]')) return;
           var tag = (el.tagName || '').toLowerCase();
+          if (!/^(iframe|img)$/.test(tag) && !el.style.backgroundImage) return;
+
           var idClass = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '') +
-            ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+            ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('data-ad') || '')).toLowerCase();
           var adNamed = /(^|[\\s_-])(ad|ads|advert|advertisement|banner|sponsor|推广|广告)([\\s_-]|$)/i.test(idClass) ||
             el.hasAttribute('data-ad') || (el.getAttribute('aria-label') || '').indexOf('广告') >= 0;
+
           var r = el.getBoundingClientRect();
+          var w = Math.max(r.width, el.naturalWidth ? Math.min(el.naturalWidth, vw * 2) : 0);
+          var h = Math.max(r.height, el.naturalHeight ? Math.min(el.naturalHeight, 500) : 0);
+          var ratio = w / Math.max(1, h);
+          var wideCreative = r.width >= vw * 0.68 && r.height >= 48 &&
+            r.height <= Math.min(340, vh * 0.42) && ratio >= 2.15;
+          var inEdgeBand = r.top <= vh * 0.38 || r.bottom >= vh * 0.62;
           var style = getComputedStyle(el);
-          var edge = (style.position === 'fixed' || style.position === 'sticky') &&
-            (r.top <= 12 || r.bottom >= innerHeight - 12);
-          var bannerSize = r.width >= innerWidth * 0.45 && r.height >= 36 &&
-            r.height <= Math.min(320, innerHeight * 0.4);
-          if (adNamed && bannerSize && (edge || tag === 'iframe')) {
-            el.style.setProperty('display', 'none', 'important');
-            el.style.setProperty('pointer-events', 'none', 'important');
-            el.setAttribute('data-mdm-ad-hidden', '1');
+          var fixedEdge = (style.position === 'fixed' || style.position === 'sticky') &&
+            (r.top <= 12 || r.bottom >= vh - 12);
+          var iframeBanner = tag === 'iframe' && r.width >= vw * 0.55 &&
+            r.height >= 40 && r.height <= Math.min(420, vh * 0.5);
+          if (!(adNamed && (wideCreative || iframeBanner || fixedEdge) ||
+                wideCreative && inEdgeBand || iframeBanner && inEdgeBand)) return;
+
+          // 向上寻找真正承载横幅的链接/包装层，避免只隐藏图片后留下空白点击区域。
+          var victim = el;
+          for (var p = el.parentElement, depth = 0; p && depth < 3; p = p.parentElement, depth++) {
+            if (p === document.body || p === document.documentElement) break;
+            var pr = p.getBoundingClientRect();
+            if (pr.width >= vw * 0.62 && pr.height >= 40 &&
+                pr.height <= Math.min(420, vh * 0.5) && pr.width / Math.max(1, pr.height) >= 1.8) {
+              victim = p;
+            } else if (victim !== el) {
+              break;
+            }
           }
+          if (victim.hasAttribute('data-mdm-allow-click') || victim.closest('[data-mdm-allow-click]')) return;
+          victim.style.setProperty('display', 'none', 'important');
+          victim.style.setProperty('pointer-events', 'none', 'important');
+          victim.setAttribute('data-mdm-ad-hidden', '1');
         });
       } catch (e) {}
     }
     hideAdBanners(document);
     window.addEventListener('load', function () { hideAdBanners(document); }, true);
     window.addEventListener('resize', function () { hideAdBanners(document); }, true);
+    window.addEventListener('scroll', function () { hideAdBanners(document); }, true);
 
     if (window.MutationObserver && document.documentElement) {
       var observer = new MutationObserver(function (records) {
