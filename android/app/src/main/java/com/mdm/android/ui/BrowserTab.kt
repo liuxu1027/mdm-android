@@ -1034,6 +1034,184 @@ private val HOOK_JS = """
 })();
 """.trimIndent()
 
+
+/**
+ * 点击层/空白区域广告跳转防护：
+ * - 只处理覆盖页面大部分区域、透明且可疑的 fixed/absolute 元素；
+ * - 保留链接、按钮、表单、媒体控件和播放器交互；
+ * - 拦截普通空白区域点击后触发的 window.open/popunder。
+ * 仅在浏览器去广告总开关开启时注入。
+ */
+private val CLICK_GUARD_JS = """
+(function () {
+  try {
+    if (window.__mdmClickGuardInstalled) return;
+    window.__mdmClickGuardInstalled = true;
+
+    var lastSafeGesture = 0;
+    var lastGestureWasAction = false;
+    var scanTimer = 0;
+
+    function area(el) {
+      try {
+        var r = el.getBoundingClientRect();
+        return Math.max(0, r.width) * Math.max(0, r.height);
+      } catch (e) { return 0; }
+    }
+
+    function isActionable(el) {
+      try {
+        for (var n = el, depth = 0; n && depth < 7; n = n.parentElement, depth++) {
+          var tag = (n.tagName || '').toLowerCase();
+          if (/^(a|button|input|select|textarea|label|summary|video|audio|iframe|object|embed)$/.test(tag)) return true;
+          if (n.isContentEditable || n.getAttribute('role') === 'button' ||
+              n.getAttribute('role') === 'link' || n.hasAttribute('onclick')) return true;
+          if (n.closest && n.closest('[data-mdm-allow-click]')) return true;
+        }
+      } catch (e) {}
+      return false;
+    }
+
+    function suspiciousOverlay(el) {
+      try {
+        if (!el || el === document.body || el === document.documentElement) return false;
+        if (el.hasAttribute('data-mdm-allow-click')) return false;
+        if (isActionable(el)) return false;
+
+        var s = window.getComputedStyle(el);
+        if (!s || (s.position !== 'fixed' && s.position !== 'absolute')) return false;
+        if (s.display === 'none' || s.visibility === 'hidden' || s.pointerEvents === 'none') return false;
+
+        var r = el.getBoundingClientRect();
+        var vw = Math.max(document.documentElement.clientWidth, window.innerWidth || 0);
+        var vh = Math.max(document.documentElement.clientHeight, window.innerHeight || 0);
+        if (!vw || !vh) return false;
+
+        var ratio = (Math.max(0, r.width) * Math.max(0, r.height)) / (vw * vh);
+        var opacity = parseFloat(s.opacity || '1');
+        var transparent = opacity <= 0.10;
+        var coversScreen = ratio >= 0.32 &&
+          r.width >= vw * 0.55 && r.height >= vh * 0.35;
+        var suspiciousZ = false;
+        var z = parseInt(s.zIndex, 10);
+        if (!isNaN(z) && z >= 100) suspiciousZ = true;
+
+        return coversScreen && (transparent || suspiciousZ && opacity <= 0.18);
+      } catch (e) { return false; }
+    }
+
+    function neutralize(el) {
+      if (!suspiciousOverlay(el)) return;
+      try {
+        el.style.setProperty('pointer-events', 'none', 'important');
+        el.setAttribute('data-mdm-click-guard', '1');
+      } catch (e) {}
+    }
+
+    function scan(root) {
+      try {
+        if (!root) root = document;
+        if (root.nodeType === 1) neutralize(root);
+        var nodes = root.querySelectorAll ? root.querySelectorAll('*') : [];
+        for (var i = 0; i < nodes.length && i < 1800; i++) neutralize(nodes[i]);
+      } catch (e) {}
+    }
+
+    function scheduleScan() {
+      if (scanTimer) return;
+      scanTimer = setTimeout(function () {
+        scanTimer = 0;
+        scan(document);
+      }, 120);
+    }
+
+    document.addEventListener('DOMContentLoaded', scheduleScan, true);
+    window.addEventListener('load', scheduleScan, true);
+    window.addEventListener('resize', scheduleScan, true);
+    window.addEventListener('scroll', scheduleScan, true);
+
+    document.addEventListener('pointerdown', function (ev) {
+      try {
+        var target = ev.target;
+        lastGestureWasAction = isActionable(target);
+        if (lastGestureWasAction) lastSafeGesture = Date.now();
+        else lastSafeGesture = 0;
+
+        // 命中可疑透明覆盖层时，直接穿透该层。
+        for (var n = target, depth = 0; n && depth < 5; n = n.parentElement, depth++) {
+          if (suspiciousOverlay(n)) {
+            neutralize(n);
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+            return;
+          }
+        }
+      } catch (e) {}
+    }, true);
+
+    document.addEventListener('click', function (ev) {
+      try {
+        if (isActionable(ev.target)) {
+          lastGestureWasAction = true;
+          lastSafeGesture = Date.now();
+          return;
+        }
+        lastGestureWasAction = false;
+        lastSafeGesture = 0;
+
+        for (var n = ev.target, depth = 0; n && depth < 5; n = n.parentElement, depth++) {
+          if (suspiciousOverlay(n)) {
+            neutralize(n);
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+            return;
+          }
+        }
+      } catch (e) {}
+    }, true);
+
+    // window.open 经常被广告脚本用于“点击页面任意位置即跳转”。
+    // 真实链接/按钮触发的打开仍放行；空白区域触发的弹窗予以阻止。
+    try {
+      var originalOpen = window.open;
+      window.open = function (url, name, features) {
+        try {
+          var elapsed = Date.now() - lastSafeGesture;
+          if (!lastGestureWasAction || elapsed > 900) {
+            return null;
+          }
+        } catch (e) { return null; }
+        return originalOpen.apply(window, arguments);
+      };
+    } catch (e) {}
+
+    if (window.MutationObserver && document.documentElement) {
+      var observer = new MutationObserver(function (records) {
+        try {
+          records.forEach(function (record) {
+            if (record.type === 'childList') {
+              record.addedNodes.forEach(function (node) {
+                if (node.nodeType === 1) {
+                  neutralize(node);
+                  scan(node);
+                }
+              });
+            } else if (record.type === 'attributes') {
+              neutralize(record.target);
+            }
+          });
+        } catch (e) {}
+      });
+      observer.observe(document.documentElement, {
+        childList: true, subtree: true, attributes: true,
+        attributeFilter: ['style', 'class']
+      });
+    }
+    scheduleScan();
+  } catch (e) {}
+})();
+""".trimIndent()
+
 /**
  * 隐形广告遮罩拦截（item 36）：内嵌 adblock-overlay v1.1.1 的核心逻辑。
  * 来源：https://github.com/devycx/adblock-overlay（MIT 协议，作者 ycx）。
@@ -1530,6 +1708,9 @@ fun BrowserTab(
                     // 注意：这次试注不置位——跨页跳转时它可能丢在旧页面的 JS 上下文里，
                     // 真正起作用的是 onPageFinished 那一次（见下面）。
                     tab.overlayInjected = false
+                    if (prefs.getBoolean(PREF_ADBLOCK, true)) {
+                        view?.evaluateJavascript(CLICK_GUARD_JS, null)
+                    }
                     if (prefs.getBoolean(PREF_ADBLOCK, true) && prefs.getBoolean(PREF_OVERLAY_BLOCK, true)) {
                         view?.evaluateJavascript(OVERLAY_BLOCK_JS, null)
                     }
@@ -1557,6 +1738,10 @@ fun BrowserTab(
                     tab.canGoForward = view?.canGoForward() ?: false
                     // 注入 fetch/XHR 挂钩（对付 blob/MSE 播放页）。
                     view?.evaluateJavascript(HOOK_JS, null)
+                    // 点击层防护：补注确保页面加载完成后也生效（脚本自身防重复）。
+                    if (prefs.getBoolean(PREF_ADBLOCK, true)) {
+                        view?.evaluateJavascript(CLICK_GUARD_JS, null)
+                    }
                     // 遮罩脚本本页还没注过就补注一次（per-load 标志，注完置位；
                     // onPageFinished 可能因 iframe 多次回调，标志防重复）。
                     if (prefs.getBoolean(PREF_ADBLOCK, true) && prefs.getBoolean(PREF_OVERLAY_BLOCK, true) && !tab.overlayInjected) {
