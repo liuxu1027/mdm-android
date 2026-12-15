@@ -1204,7 +1204,11 @@ private val CLICK_GUARD_JS = """
         nodes.forEach(function (el) {
           if (!el || el.hasAttribute('data-mdm-allow-click') || el.closest('[data-mdm-allow-click]')) return;
           var tag = (el.tagName || '').toLowerCase();
-          if (!/^(iframe|img)$/.test(tag) && !el.style.backgroundImage) return;
+          // 广告图经常由站点 CSS 类规则设置背景图，而不是写在 style 属性里；
+          // 这里必须读 computedStyle，否则这类横幅会被前面的筛选条件直接漏掉。
+          var style = getComputedStyle(el);
+          var hasBackgroundImage = style.backgroundImage && style.backgroundImage !== 'none';
+          if (!/^(iframe|img)$/.test(tag) && !hasBackgroundImage) return;
 
           var idClass = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '') +
             ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('data-ad') || '')).toLowerCase();
@@ -1218,7 +1222,6 @@ private val CLICK_GUARD_JS = """
           var wideCreative = r.width >= vw * 0.68 && r.height >= 48 &&
             r.height <= Math.min(340, vh * 0.42) && ratio >= 2.15;
           var inEdgeBand = r.top <= vh * 0.38 || r.bottom >= vh * 0.62;
-          var style = getComputedStyle(el);
           var fixedEdge = (style.position === 'fixed' || style.position === 'sticky') &&
             (r.top <= 12 || r.bottom >= vh - 12);
           var iframeBanner = tag === 'iframe' && r.width >= vw * 0.55 &&
