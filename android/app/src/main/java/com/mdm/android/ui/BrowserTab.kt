@@ -1245,8 +1245,13 @@ private val CLICK_GUARD_JS = """
           var inEdgeBand = r.top <= vh * 0.38 || r.bottom >= vh * 0.62;
           var fixedEdge = (style.position === 'fixed' || style.position === 'sticky') &&
             (r.top <= 12 || r.bottom >= vh - 12);
-          var iframeBanner = tag === 'iframe' && r.width >= vw * 0.55 &&
-            r.height >= 40 && r.height <= Math.min(420, vh * 0.5);
+          // 播放器 iframe（play.dyttzyv.com/share/ 这类）也是全宽贴顶，不能误藏：
+          // src 含 play/share/player/video 的放行；横幅 iframe 一般高 <=160 且很扁。
+          var iframeSrc = (el.getAttribute && el.getAttribute('src') || '').toLowerCase();
+          var playerIframe = tag === 'iframe' &&
+            /(play|share|player|video|embed)/.test(iframeSrc);
+          var iframeBanner = tag === 'iframe' && !playerIframe && r.width >= vw * 0.55 &&
+            r.height >= 40 && r.height <= 160 && ratio >= 2.5;
           // 全宽图片被外站链接包裹：这类横幅不要求在边缘带，链接跳外域名即藏。
           var externalLinked = false;
           try {
@@ -1274,7 +1279,7 @@ private val CLICK_GUARD_JS = """
             (r.top <= 12 || r.bottom >= vh - 12);
           // 边缘带全宽矮条只对 img/iframe 直接藏；div/a 背景图还要外站图、外链、
           // 广告命名或 fixed 贴边之一，避免把站点自己的同域名顶栏背景图藏掉。
-          var wideImgEdge = /^(iframe|img)$/.test(tag) && wideCreative && inEdgeBand;
+          var wideImgEdge = (/^(img)$/.test(tag) || tag === 'iframe' && !playerIframe && r.height <= 160) && wideCreative && inEdgeBand;
           // 广告联盟横幅：随机标签自定义元素（kypdum/vtvqcym 这类）全宽矮条，
           // 或全宽 data URI 背景图（图片不走网络，域名拦截看不见）。
           var knownTags = /^(div|a|span|section|header|footer|nav|main|article|aside|ul|ol|li|p|h1|h2|h3|h4|h5|h6|table|form|button|input|select|textarea|label|video|audio|canvas|svg|figure|figcaption|blockquote|pre|code|em|strong|small|i|b|u|s|br|hr|img|iframe)$/;
