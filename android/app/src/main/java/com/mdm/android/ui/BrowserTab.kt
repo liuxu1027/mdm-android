@@ -1185,6 +1185,42 @@ private val CLICK_GUARD_JS = """
       };
     } catch (e) {}
 
+    // 隐藏常见顶部/底部广告横幅；仅处理带广告语义标记的节点，避免误删影视内容。
+    function hideAdBanners(root) {
+      try {
+        root = root || document;
+        var selector = 'iframe, [id*="ad" i], [class*="ad" i], [id*="banner" i], [class*="banner" i], [data-ad], [aria-label*="广告"]';
+        var nodes = [];
+        if (root.nodeType === 1) nodes.push(root);
+        if (root.querySelectorAll) {
+          var found = root.querySelectorAll(selector);
+          for (var i = 0; i < found.length && i < 1000; i++) nodes.push(found[i]);
+        }
+        nodes.forEach(function (el) {
+          if (!el || el.hasAttribute('data-mdm-allow-click')) return;
+          var tag = (el.tagName || '').toLowerCase();
+          var idClass = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '') +
+            ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+          var adNamed = /(^|[\\s_-])(ad|ads|advert|advertisement|banner|sponsor|推广|广告)([\\s_-]|$)/i.test(idClass) ||
+            el.hasAttribute('data-ad') || (el.getAttribute('aria-label') || '').indexOf('广告') >= 0;
+          var r = el.getBoundingClientRect();
+          var style = getComputedStyle(el);
+          var edge = (style.position === 'fixed' || style.position === 'sticky') &&
+            (r.top <= 12 || r.bottom >= innerHeight - 12);
+          var bannerSize = r.width >= innerWidth * 0.45 && r.height >= 36 &&
+            r.height <= Math.min(320, innerHeight * 0.4);
+          if (adNamed && bannerSize && (edge || tag === 'iframe')) {
+            el.style.setProperty('display', 'none', 'important');
+            el.style.setProperty('pointer-events', 'none', 'important');
+            el.setAttribute('data-mdm-ad-hidden', '1');
+          }
+        });
+      } catch (e) {}
+    }
+    hideAdBanners(document);
+    window.addEventListener('load', function () { hideAdBanners(document); }, true);
+    window.addEventListener('resize', function () { hideAdBanners(document); }, true);
+
     if (window.MutationObserver && document.documentElement) {
       var observer = new MutationObserver(function (records) {
         try {
@@ -1200,6 +1236,7 @@ private val CLICK_GUARD_JS = """
               neutralize(record.target);
             }
           });
+          hideAdBanners(document);
         } catch (e) {}
       });
       observer.observe(document.documentElement, {
@@ -1677,6 +1714,17 @@ fun BrowserTab(
                         Toast.makeText(context, "已添加下载", Toast.LENGTH_SHORT).show()
                         return true
                     }
+                    // 主框架无用户手势的跨站跳转常见于点击劫持/广告脚本重定向。
+                    // 用户主动点击的链接（hasGesture=true）及同站导航不受影响。
+                    val currentHost = hostOf(view?.url.orEmpty())
+                    val targetHost = hostOf(url)
+                    if (prefs.getBoolean(PREF_ADBLOCK, true) &&
+                        request.isForMainFrame && !request.hasGesture() &&
+                        currentHost != null && targetHost != null &&
+                        !currentHost.equals(targetHost, ignoreCase = true)) {
+                        blockedCount++
+                        return true
+                    }
                     // 点击跳转：目标是广告域名或命中自定义过滤器就拦截。
                     if (shouldBlockUrl(url)) {
                         blockedCount++
@@ -1790,7 +1838,8 @@ fun BrowserTab(
                             request: WebResourceRequest?
                         ): Boolean {
                             val url = request?.url?.toString() ?: return true
-                            if (adBlock && isAdUrl(url)) {
+                            if (adBlock && shouldBlockUrl(url)) {
+                                mainHandler.post { blockedCount++ }
                                 finishTemp()
                                 return true
                             }
