@@ -284,7 +284,12 @@ private val AD_DOMAINS = setOf(
     "talkingdata.com",
     "miaozhen.com",
     "sensorsdata.cn",
-    "growingio.com"
+    "growingio.com",
+    // 影视站广告联盟脚本域名（2026-12-15 qwmkv/66s6 实测）：脚本注入随机标签
+    // 自定义元素 + base64 data URI 背景图横幅，子域名数字轮换，按后缀匹配。
+    "qiq15od.com",
+    "82gd88v.com",
+    "iaqienbz.com"
 )
 
 private val MEDIA_EXTS = setOf(
@@ -1190,35 +1195,51 @@ private val CLICK_GUARD_JS = """
     function hideAdBanners(root) {
       try {
         root = root || document;
-        var selector = 'iframe, img, [style*="background-image"], [id*="ad" i], [class*="ad" i], [id*="banner" i], [class*="banner" i], [data-ad], [aria-label*="广告"]';
+        var selector = 'iframe, img, a[href], [style*="background-image"], [id*="ad" i], [class*="ad" i], [id*="banner" i], [class*="banner" i], [data-ad], [aria-label*="广告"]';
         var nodes = [];
         if (root.nodeType === 1) nodes.push(root);
         if (root.querySelectorAll) {
           var found = root.querySelectorAll(selector);
           for (var i = 0; i < found.length && i < 1600; i++) nodes.push(found[i]);
         }
+        // 横幅常是 body 的直接子元素（顶部静态条/底部 fixed 条），class 又不带 ad/banner、
+        // 背景图写在 CSS 类里时上面的选择器根本选不中它；把 body 直接子元素补进来查。
+        if (document.body && document.body.children) {
+          var kids = document.body.children;
+          for (var k = 0; k < kids.length; k++) {
+            if (nodes.indexOf(kids[k]) < 0) nodes.push(kids[k]);
+          }
+        }
         var vw = Math.max(document.documentElement.clientWidth, window.innerWidth || 0);
         var vh = Math.max(document.documentElement.clientHeight, window.innerHeight || 0);
         if (!vw || !vh) return;
 
         nodes.forEach(function (el) {
-          if (!el || el.hasAttribute('data-mdm-allow-click') || el.closest('[data-mdm-allow-click]')) return;
+          if (!el || !el.hasAttribute || el.hasAttribute('data-mdm-allow-click') ||
+              (el.closest && el.closest('[data-mdm-allow-click]'))) return;
           var tag = (el.tagName || '').toLowerCase();
+          var r = el.getBoundingClientRect();
+          // 先用尺寸便宜地筛掉绝大多数普通链接/容器，再读 computedStyle（贵）。
+          if (!/^(iframe|img)$/.test(tag) &&
+              (r.width < vw * 0.55 || r.height < 40 || r.height > Math.min(420, vh * 0.5))) return;
           // 广告图经常由站点 CSS 类规则设置背景图，而不是写在 style 属性里；
           // 这里必须读 computedStyle，否则这类横幅会被前面的筛选条件直接漏掉。
           var style = getComputedStyle(el);
-          var hasBackgroundImage = style.backgroundImage && style.backgroundImage !== 'none';
-          if (!/^(iframe|img)$/.test(tag) && !hasBackgroundImage) return;
+          var bgImage = style.backgroundImage || '';
+          // 只认 url(...) 背景图；渐变（linear-gradient）多是站点自己的顶栏/按钮，不算广告图。
+          var hasBackgroundImage = bgImage.indexOf('url(') >= 0;
+          var knownTagEarly = /^(div|a|span|section|header|footer|nav|main|article|aside|ul|ol|li|p|h1|h2|h3|h4|h5|h6|table|form|button|input|select|textarea|label|video|audio|canvas|svg|figure|figcaption|blockquote|pre|code|em|strong|small|i|b|u|s|br|hr)$/.test(tag);
+          if (!/^(iframe|img)$/.test(tag) && !hasBackgroundImage && knownTagEarly) return;
 
           var idClass = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '') +
             ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('data-ad') || '')).toLowerCase();
           var adNamed = /(^|[\\s_-])(ad|ads|advert|advertisement|banner|sponsor|推广|广告)([\\s_-]|$)/i.test(idClass) ||
             el.hasAttribute('data-ad') || (el.getAttribute('aria-label') || '').indexOf('广告') >= 0;
 
-          var r = el.getBoundingClientRect();
-          var w = Math.max(r.width, el.naturalWidth ? Math.min(el.naturalWidth, vw * 2) : 0);
-          var h = Math.max(r.height, el.naturalHeight ? Math.min(el.naturalHeight, 500) : 0);
-          var ratio = w / Math.max(1, h);
+          // 宽高比只看页面上实际显示的尺寸。广告素材原图常是 1200x628 这类比例，
+          // 显示时被裁成全宽矮条；把 naturalWidth/naturalHeight 混进来算，
+          // ratio 会被原图拉到 2.15 以下，横幅就漏了。
+          var ratio = r.width / Math.max(1, r.height);
           var wideCreative = r.width >= vw * 0.68 && r.height >= 48 &&
             r.height <= Math.min(340, vh * 0.42) && ratio >= 2.15;
           var inEdgeBand = r.top <= vh * 0.38 || r.bottom >= vh * 0.62;
@@ -1226,8 +1247,47 @@ private val CLICK_GUARD_JS = """
             (r.top <= 12 || r.bottom >= vh - 12);
           var iframeBanner = tag === 'iframe' && r.width >= vw * 0.55 &&
             r.height >= 40 && r.height <= Math.min(420, vh * 0.5);
+          // 全宽图片被外站链接包裹：这类横幅不要求在边缘带，链接跳外域名即藏。
+          var externalLinked = false;
+          try {
+            var link = el.closest ? el.closest('a[href]') : null;
+            if (link && link.hostname && link.hostname !== location.hostname &&
+                r.width >= vw * 0.68 && r.height >= 48) externalLinked = true;
+          } catch (e) {}
+          // 全宽背景图且图片挂在外站域名：广告素材基本都挂广告 CDN，
+          // 站点自己的顶栏背景图是同域名/相对路径，不会误伤。
+          var externalBackground = false;
+          try {
+            var bgMatch = /url\(["']?([^"')]+)["']?\)/.exec(bgImage);
+            if (bgMatch) {
+              var bgHost = new URL(bgMatch[1], location.href).hostname;
+              if (bgHost && bgHost !== location.hostname &&
+                  r.width >= vw * 0.68 && r.height >= 48 &&
+                  r.height <= Math.min(340, vh * 0.42) && ratio >= 2.15) externalBackground = true;
+            }
+          } catch (e) {}
+          // 贴顶/贴底 fixed 的全宽矮条（img/iframe/背景图）不看命名直接藏；
+          // 站点自己的底部导航是纯色背景+图标，进不了这里。
+          var fixedBanner = (style.position === 'fixed' || style.position === 'sticky') &&
+            r.width >= vw * 0.9 && r.height >= 48 &&
+            r.height <= Math.min(340, vh * 0.42) && ratio >= 2.15 &&
+            (r.top <= 12 || r.bottom >= vh - 12);
+          // 边缘带全宽矮条只对 img/iframe 直接藏；div/a 背景图还要外站图、外链、
+          // 广告命名或 fixed 贴边之一，避免把站点自己的同域名顶栏背景图藏掉。
+          var wideImgEdge = /^(iframe|img)$/.test(tag) && wideCreative && inEdgeBand;
+          // 广告联盟横幅：随机标签自定义元素（kypdum/vtvqcym 这类）全宽矮条，
+          // 或全宽 data URI 背景图（图片不走网络，域名拦截看不见）。
+          var knownTags = /^(div|a|span|section|header|footer|nav|main|article|aside|ul|ol|li|p|h1|h2|h3|h4|h5|h6|table|form|button|input|select|textarea|label|video|audio|canvas|svg|figure|figcaption|blockquote|pre|code|em|strong|small|i|b|u|s|br|hr|img|iframe)$/;
+          var customBanner = !knownTags.test(tag) && r.width >= vw * 0.9 &&
+            r.height >= 48 && r.height <= Math.min(340, vh * 0.42);
+          var dataUriBanner = bgImage.indexOf('url("data:') >= 0 || bgImage.indexOf("url('data:") >= 0 ||
+            bgImage.indexOf('url(data:') >= 0;
+          dataUriBanner = dataUriBanner && r.width >= vw * 0.9 &&
+            r.height >= 48 && r.height <= Math.min(340, vh * 0.42);
           if (!(adNamed && (wideCreative || iframeBanner || fixedEdge) ||
-                wideCreative && inEdgeBand || iframeBanner && inEdgeBand)) return;
+                wideImgEdge || iframeBanner && inEdgeBand ||
+                externalLinked || externalBackground || fixedBanner ||
+                customBanner || dataUriBanner)) return;
 
           // 向上寻找真正承载横幅的链接/包装层，避免只隐藏图片后留下空白点击区域。
           var victim = el;
@@ -1249,6 +1309,13 @@ private val CLICK_GUARD_JS = """
       } catch (e) {}
     }
     hideAdBanners(document);
+    // 广告脚本常在页面稳定后延迟插入横幅，或用定时器把 display 改回来；
+    // 前 30 秒每秒重扫一次兜底，之后靠 MutationObserver。
+    var bannerRescans = 0;
+    var bannerTimer = setInterval(function () {
+      hideAdBanners(document);
+      if (++bannerRescans >= 30) clearInterval(bannerTimer);
+    }, 1000);
     window.addEventListener('load', function () { hideAdBanners(document); }, true);
     window.addEventListener('resize', function () { hideAdBanners(document); }, true);
     window.addEventListener('scroll', function () { hideAdBanners(document); }, true);
