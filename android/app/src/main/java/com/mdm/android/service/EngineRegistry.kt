@@ -39,6 +39,11 @@ object EngineRegistry {
     }
 
     @Synchronized
+    fun detach() {
+        engine = null
+    }
+
+    @Synchronized
     fun publish(snapshot: List<DownloadTask>) {
         nativeTasks = snapshot
         publishCombined()
@@ -80,6 +85,7 @@ object EngineRegistry {
         if (!existed) return false
         nativeTasks = nativeTasks.filterNot { it.id == id }
         youtubeTasks = youtubeTasks.filterNot { it.id == id }
+        createdAtById.remove(id)
         publishCombined()
         return true
     }
@@ -94,6 +100,7 @@ object EngineRegistry {
     fun removeYoutube(id: String): DownloadTask? {
         val removed = youtubeTasks.firstOrNull { it.id == id }
         youtubeTasks = youtubeTasks.filterNot { it.id == id }
+        createdAtById.remove(id)
         publishCombined()
         return removed
     }

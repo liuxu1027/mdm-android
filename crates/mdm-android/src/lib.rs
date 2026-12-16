@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::runtime::Runtime;
@@ -89,17 +89,16 @@ pub trait ProgressListener: Send + Sync {
 }
 
 type TaskMap = Arc<Mutex<HashMap<String, DownloadTask>>>;
-type ListenerSlot = Arc<Mutex<Option<Box<dyn ProgressListener>>>>;
+type ListenerSlot = Arc<Mutex<Option<Arc<dyn ProgressListener>>>>;
 
 fn notify_all(tasks: &TaskMap, listener: &ListenerSlot) {
     let snapshot = tasks
         .lock()
         .map(|map| map.values().cloned().collect::<Vec<_>>())
         .unwrap_or_default();
-    if let Ok(guard) = listener.lock() {
-        if let Some(cb) = guard.as_ref() {
-            cb.on_tasks_updated(snapshot);
-        }
+    let cb = listener.lock().ok().and_then(|guard| guard.clone());
+    if let Some(cb) = cb {
+        cb.on_tasks_updated(snapshot);
     }
 }
 
@@ -448,17 +447,27 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
     }
 }
 
-/// 用户填的文件名：去掉路径分隔符（否则会跑出下载目录），空的按 None 处理。
+/// 清理文件名：过滤路径分隔符、控制字符、FAT32/exFAT 非法字符及 `.` / `..`，防止路径穿越。
+fn sanitize_filename(raw: &str) -> Option<String> {
+    let without_fragment = raw.split('#').next().unwrap_or(raw);
+    let cleaned: String = without_fragment
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').trim().to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// 用户填的文件名：去掉路径分隔符及非法字符（否则会跑出下载目录），空的按 None 处理。
 fn clean_filename(filename: Option<String>) -> Option<String> {
-    filename.and_then(|f| {
-        let cleaned: String = f.chars().filter(|c| !matches!(c, '/' | '\\')).collect();
-        let cleaned = cleaned.trim().to_string();
-        if cleaned.is_empty() {
-            None
-        } else {
-            Some(cleaned)
-        }
-    })
+    filename.and_then(|f| sanitize_filename(&f))
 }
 
 #[derive(uniffi::Object)]
@@ -473,6 +482,8 @@ pub struct DownloadEngine {
     /// 判断“有没有循环在跑、能接住 Queued 状态”。
     torrent_loops: Arc<Mutex<HashSet<String>>>,
     hls_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    run_tokens: Arc<Mutex<HashMap<String, u64>>>,
+    next_run_token: Arc<AtomicU64>,
     torrents: Arc<tokio::sync::Mutex<Option<Arc<Torrents>>>>,
     default_connections: Arc<Mutex<u32>>,
     speed_limit_bps: Arc<Mutex<u64>>,
@@ -513,6 +524,8 @@ impl DownloadEngine {
             torrent_hashes: Arc::new(Mutex::new(HashMap::new())),
             torrent_loops: Arc::new(Mutex::new(HashSet::new())),
             hls_cancels: Arc::new(Mutex::new(HashMap::new())),
+            run_tokens: Arc::new(Mutex::new(HashMap::new())),
+            next_run_token: Arc::new(AtomicU64::new(1)),
             torrents: Arc::new(tokio::sync::Mutex::new(None)),
             default_connections: Arc::new(Mutex::new(8)),
             speed_limit_bps: Arc::new(Mutex::new(0)),
@@ -527,7 +540,7 @@ impl DownloadEngine {
 
     pub fn set_listener(&self, listener: Option<Box<dyn ProgressListener>>) {
         if let Ok(mut guard) = self.listener.lock() {
-            *guard = listener;
+            *guard = listener.map(Arc::from);
         }
         notify_all(&self.tasks, &self.listener);
     }
@@ -639,14 +652,15 @@ impl DownloadEngine {
 
         let id = Uuid::new_v4().to_string();
         let resolved_name = clean_filename(filename).unwrap_or_else(|| {
-            url.split('/')
+            let raw = url
+                .split('/')
                 .last()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("download.bin")
                 .split('?')
                 .next()
-                .unwrap_or("download.bin")
-                .to_string()
+                .unwrap_or("download.bin");
+            sanitize_filename(raw).unwrap_or_else(|| "download.bin".to_string())
         });
         // 同名文件已存在时加随机字母，避免后下的把先下完的顶掉。
         let save_path = unique_path(&self.download_dir, &resolved_name);
@@ -712,14 +726,15 @@ impl DownloadEngine {
 
         let id = Uuid::new_v4().to_string();
         let base_name = clean_filename(filename).unwrap_or_else(|| {
-            url.split('/')
+            let raw = url
+                .split('/')
                 .last()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("video")
                 .split('?')
                 .next()
-                .unwrap_or("video")
-                .to_string()
+                .unwrap_or("video");
+            sanitize_filename(raw).unwrap_or_else(|| "video".to_string())
         });
         // 输出一定是 .ts（分片是 MPEG-TS 容器）；去掉原扩展名再加 .ts。
         let stem = base_name
@@ -819,8 +834,9 @@ impl DownloadEngine {
         })?;
 
         let id = Uuid::new_v4().to_string();
-        let display_name =
-            extract_magnet_dn(&magnet_uri).unwrap_or_else(|| "Magnet Torrent".into());
+        let display_name = extract_magnet_dn(&magnet_uri)
+            .and_then(|n| sanitize_filename(&n))
+            .unwrap_or_else(|| "Magnet Torrent".into());
         let save_path = self.download_dir.join(&display_name);
         let selected_files: Option<Vec<u32>> =
             if files.is_empty() { None } else { Some(files) };
@@ -953,6 +969,15 @@ impl DownloadEngine {
             .map(|map| map.get(&id).cloned())
             .unwrap_or(None)
             .ok_or_else(|| MdmError::NotFound { id: id.clone() })?;
+
+        match task.state {
+            DownloadState::Paused | DownloadState::Failed => {}
+            DownloadState::Queued | DownloadState::Downloading | DownloadState::Completed => {
+                return Err(MdmError::Engine {
+                    reason: format!("当前状态不可恢复: {:?}", task.state),
+                });
+            }
+        }
 
         match task.kind {
             DownloadKind::Http => {
@@ -1114,6 +1139,7 @@ impl DownloadEngine {
                         );
                     }
                 }
+                return Ok(());
             }
         }
         // 清理成功后才从列表里拿掉任务。
@@ -1429,6 +1455,11 @@ impl DownloadEngine {
         let handles = Arc::clone(&self.http_handles);
         let max_concurrent_tasks = Arc::clone(&self.max_concurrent_tasks);
         let active_tasks = Arc::clone(&self.active_tasks);
+        let run_tokens = Arc::clone(&self.run_tokens);
+        let my_token = self.next_run_token.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut tokens) = run_tokens.lock() {
+            tokens.insert(task_id.clone(), my_token);
+        }
         self.runtime.spawn(async move {
             let Some(_task_slot) = acquire_task_slot(
                 &tasks,
@@ -1541,8 +1572,17 @@ impl DownloadEngine {
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
-            if let Ok(mut h) = handles.lock() {
-                h.remove(&task_id);
+            let is_current = run_tokens
+                .lock()
+                .map(|m| m.get(&task_id).copied() == Some(my_token))
+                .unwrap_or(false);
+            if is_current {
+                if let Ok(mut h) = handles.lock() {
+                    h.remove(&task_id);
+                }
+                if let Ok(mut tokens) = run_tokens.lock() {
+                    tokens.remove(&task_id);
+                }
             }
         });
     }
@@ -1558,9 +1598,14 @@ impl DownloadEngine {
         let hls_parallel_segments = Arc::clone(&self.hls_parallel_segments);
         let max_concurrent_tasks = Arc::clone(&self.max_concurrent_tasks);
         let active_tasks = Arc::clone(&self.active_tasks);
+        let run_tokens = Arc::clone(&self.run_tokens);
+        let my_token = self.next_run_token.fetch_add(1, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         // Referer 只接受能解析成 URL 的值；没有就由 hls 里用播放列表自身的 origin 代替。
         let referer = referer.filter(|r| url::Url::parse(r).is_ok());
+        if let Ok(mut tokens) = run_tokens.lock() {
+            tokens.insert(task_id.clone(), my_token);
+        }
         if let Ok(mut map) = cancels.lock() {
             map.insert(task_id.clone(), Arc::clone(&cancel));
         }
@@ -1574,8 +1619,17 @@ impl DownloadEngine {
             )
             .await
             else {
-                if let Ok(mut map) = cancels.lock() {
-                    map.remove(&task_id);
+                let is_current = run_tokens
+                    .lock()
+                    .map(|m| m.get(&task_id).copied() == Some(my_token))
+                    .unwrap_or(false);
+                if is_current {
+                    if let Ok(mut map) = cancels.lock() {
+                        map.remove(&task_id);
+                    }
+                    if let Ok(mut tokens) = run_tokens.lock() {
+                        tokens.remove(&task_id);
+                    }
                 }
                 return;
             };
@@ -1583,6 +1637,9 @@ impl DownloadEngine {
             //（rustls-platform-verifier 在这里永远初始化失败，见 #29）。
             let client = match mdm_engine::tls::configure(reqwest::Client::builder())
                 .user_agent(mdm_engine::agent::automatic())
+                .connect_timeout(Duration::from_secs(15))
+                .read_timeout(Duration::from_secs(30))
+                .timeout(Duration::from_secs(120))
                 .build()
             {
                 Ok(c) => c,
@@ -1593,6 +1650,18 @@ impl DownloadEngine {
                         &task_id,
                         format!("创建网络客户端失败: {e}"),
                     );
+                    let is_current = run_tokens
+                        .lock()
+                        .map(|m| m.get(&task_id).copied() == Some(my_token))
+                        .unwrap_or(false);
+                    if is_current {
+                        if let Ok(mut map) = cancels.lock() {
+                            map.remove(&task_id);
+                        }
+                        if let Ok(mut tokens) = run_tokens.lock() {
+                            tokens.remove(&task_id);
+                        }
+                    }
                     return;
                 }
             };
@@ -1665,26 +1734,35 @@ impl DownloadEngine {
                     break Err(hls::ERR_CANCELLED.to_string());
                 }
             };
-            match result {
-                Ok(()) => {
-                    update_task(&tasks, &listener, &task_id, |t| {
-                        t.state = DownloadState::Completed;
-                        t.speed_bytes_per_sec = 0;
-                    });
-                    log::info!("[HLS] 完成: {:?}", save_path);
+            let is_current = run_tokens
+                .lock()
+                .map(|m| m.get(&task_id).copied() == Some(my_token))
+                .unwrap_or(false);
+            if is_current {
+                match result {
+                    Ok(()) => {
+                        update_task(&tasks, &listener, &task_id, |t| {
+                            t.state = DownloadState::Completed;
+                            t.speed_bytes_per_sec = 0;
+                        });
+                        log::info!("[HLS] 完成: {:?}", save_path);
+                    }
+                    Err(e) if e == hls::ERR_CANCELLED => {
+                        update_task(&tasks, &listener, &task_id, |t| {
+                            t.state = DownloadState::Paused;
+                            t.speed_bytes_per_sec = 0;
+                        });
+                    }
+                    Err(e) => {
+                        fail_task(&tasks, &listener, &task_id, expired_link_message(&e));
+                    }
                 }
-                Err(e) if e == hls::ERR_CANCELLED => {
-                    update_task(&tasks, &listener, &task_id, |t| {
-                        t.state = DownloadState::Paused;
-                        t.speed_bytes_per_sec = 0;
-                    });
+                if let Ok(mut map) = cancels.lock() {
+                    map.remove(&task_id);
                 }
-                Err(e) => {
-                    fail_task(&tasks, &listener, &task_id, expired_link_message(&e));
+                if let Ok(mut tokens) = run_tokens.lock() {
+                    tokens.remove(&task_id);
                 }
-            }
-            if let Ok(mut map) = cancels.lock() {
-                map.remove(&task_id);
             }
         });
     }
@@ -1885,7 +1963,32 @@ impl DownloadEngine {
 }
 
 fn extract_magnet_dn(uri: &str) -> Option<String> {
-    uri.split('&')
-        .find(|part| part.starts_with("dn="))
-        .map(|part| part.trim_start_matches("dn=").replace('+', " "))
+    let query = uri.split_once('?')?.1;
+    query.split('&').find_map(|part| {
+        let val = part.strip_prefix("dn=")?;
+        let plus_decoded = val.replace('+', " ");
+        let decoded = percent_decode_utf8(&plus_decoded);
+        sanitize_filename(&decoded)
+    })
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }

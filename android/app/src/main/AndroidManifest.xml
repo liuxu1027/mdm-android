@@ -6,11 +6,14 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="29" />
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
 
     <application
         android:name=".MdmApplication"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:label="MDM Android"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
@@ -67,8 +70,8 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="content" android:pathPattern=".*\.torrent" />
-                <data android:scheme="file" android:pathPattern=".*\.torrent" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\.torrent" />
+                <data android:scheme="file" android:host="*" android:pathPattern=".*\.torrent" />
             </intent-filter>
         </activity>
 

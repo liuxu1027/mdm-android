@@ -24,6 +24,7 @@ class TaskStore(context: Context) :
     // 所有写操作串在一根单线程上，避免并发写乱序。
     private val writer = Executors.newSingleThreadExecutor()
     private val writeLock = Any()
+    private val throttleLock = Any()
     private val createdAtById = ConcurrentHashMap<String, Long>()
 
     @Volatile
@@ -127,16 +128,26 @@ class TaskStore(context: Context) :
         // error_message：失败原因文本变了（比如失败后被清掉）也要立刻写库。
         // source_url：“更新链接”只改地址，状态也变，但地址本身也要进签名。
         // selectedFiles：磁力选中列表变了也要立刻写库（虽然一般是建任务时就定好）。
-        val sig = tasks.sortedBy { it.id }
+        val snapshot = tasks.toList()
+        val sig = snapshot.sortedBy { it.id }
             .joinToString("|") { "${it.id}:${it.state.name}:${it.title}:${it.savePath}:${it.errorMessage}:${it.sourceUrl}:${it.selectedFiles?.joinToString(",").orEmpty()}" }
         val now = SystemClock.elapsedRealtime()
-        if (sig != lastSignature) {
-            lastSignature = sig
-            lastSavedAtMs = now
-            saveAllInternal(tasks)
-        } else if (now - lastSavedAtMs >= PROGRESS_SAVE_INTERVAL_MS) {
-            lastSavedAtMs = now
-            val snapshot = tasks.toList()
+        val shouldSyncSave: Boolean
+        synchronized(throttleLock) {
+            if (sig != lastSignature) {
+                lastSignature = sig
+                lastSavedAtMs = now
+                shouldSyncSave = true
+            } else if (now - lastSavedAtMs >= PROGRESS_SAVE_INTERVAL_MS) {
+                lastSavedAtMs = now
+                shouldSyncSave = false
+            } else {
+                return
+            }
+        }
+        if (shouldSyncSave) {
+            saveAllInternal(snapshot)
+        } else if (!writer.isShutdown) {
             writer.execute { saveAllInternal(snapshot) }
         }
     }
@@ -144,10 +155,13 @@ class TaskStore(context: Context) :
     /** 退出/销毁前立刻落盘（同步写，保证数据进了库才走）。 */
     fun saveNow(tasks: List<DownloadTask>) {
         DownloadTaskTiming.recordTaskStates(appContext, tasks)
-        lastSavedAtMs = SystemClock.elapsedRealtime()
-        lastSignature = tasks.sortedBy { it.id }
-            .joinToString("|") { "${it.id}:${it.state.name}:${it.title}:${it.savePath}:${it.errorMessage}:${it.sourceUrl}:${it.selectedFiles?.joinToString(",").orEmpty()}" }
-        saveAllInternal(tasks)
+        val snapshot = tasks.toList()
+        synchronized(throttleLock) {
+            lastSavedAtMs = SystemClock.elapsedRealtime()
+            lastSignature = snapshot.sortedBy { it.id }
+                .joinToString("|") { "${it.id}:${it.state.name}:${it.title}:${it.savePath}:${it.errorMessage}:${it.sourceUrl}:${it.selectedFiles?.joinToString(",").orEmpty()}" }
+        }
+        saveAllInternal(snapshot)
     }
 
     private fun saveAllInternal(tasks: List<DownloadTask>) {
@@ -174,12 +188,18 @@ class TaskStore(context: Context) :
                 if (tasks.isEmpty()) {
                     db.delete(TABLE, null, null)
                 } else {
-                    val placeholders = tasks.joinToString(",") { "?" }
-                    db.delete(
-                        TABLE,
-                        "id NOT IN ($placeholders)",
-                        tasks.map { it.id }.toTypedArray()
-                    )
+                    val keepIds = tasks.mapTo(HashSet(tasks.size)) { it.id }
+                    val toDelete = mutableListOf<String>()
+                    db.rawQuery("SELECT id FROM $TABLE", null).use { c ->
+                        while (c.moveToNext()) {
+                            val existingId = c.getString(0)
+                            if (existingId !in keepIds) toDelete.add(existingId)
+                        }
+                    }
+                    toDelete.chunked(500).forEach { batch ->
+                        val placeholders = batch.joinToString(",") { "?" }
+                        db.delete(TABLE, "id IN ($placeholders)", batch.toTypedArray())
+                    }
                 }
                 db.setTransactionSuccessful()
             } finally {
@@ -194,7 +214,15 @@ class TaskStore(context: Context) :
         DownloadKind.values().firstOrNull { it.name == s }
 
     private fun stateFromString(s: String?): DownloadState =
-        DownloadState.values().firstOrNull { it.name == s } ?: DownloadState.PAUSED
+        when (val parsed = DownloadState.values().firstOrNull { it.name == s }) {
+            DownloadState.DOWNLOADING, DownloadState.QUEUED, null -> DownloadState.PAUSED
+            else -> parsed
+        }
+
+    override fun close() {
+        writer.shutdown()
+        super.close()
+    }
 
     companion object {
         private const val DB_NAME = "mdm_tasks.db"

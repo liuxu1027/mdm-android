@@ -352,7 +352,8 @@ class YoutubeDownloadManager(
                 if (id in pauseRequested) {
                     val task = get(id)
                     val prefix = task?.let { outputPrefix(it.id, it.savePath) }.orEmpty()
-                    val downloaded = observedBytes(downloadDir, id, prefix)
+                    val taskDir = task?.savePath?.let { File(it).parentFile } ?: downloadDir
+                    val downloaded = observedBytes(taskDir, id, prefix)
                     update(id) {
                         it.copy(
                             state = DownloadState.PAUSED,
@@ -365,7 +366,8 @@ class YoutubeDownloadManager(
                     val message = error.message?.take(240)?.ifBlank { null } ?: "yt-dlp 下载失败"
                     val task = get(id)
                     val prefix = task?.let { outputPrefix(it.id, it.savePath) }.orEmpty()
-                    val downloaded = observedBytes(downloadDir, id, prefix)
+                    val taskDir = task?.savePath?.let { File(it).parentFile } ?: downloadDir
+                    val downloaded = observedBytes(taskDir, id, prefix)
                     update(id) {
                         it.copy(
                             state = DownloadState.FAILED,
@@ -485,8 +487,9 @@ class YoutubeDownloadManager(
                 if (tasks.values.count { it.state == DownloadState.DOWNLOADING } >= maxActiveDownloads) {
                     return@synchronized null
                 }
-                val queued = tasks.values.firstOrNull { it.state == DownloadState.QUEUED }
-                    ?: return@synchronized null
+                val queued = tasks.values.firstOrNull {
+                    it.state == DownloadState.QUEUED && jobs[it.id]?.isActive != true
+                } ?: return@synchronized null
                 tasks[queued.id] = queued.copy(state = DownloadState.DOWNLOADING)
                 queued
             } ?: return

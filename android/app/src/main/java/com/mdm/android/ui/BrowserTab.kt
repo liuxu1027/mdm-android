@@ -1571,8 +1571,14 @@ private val SCAN_JS = """
 
 private class MdmJsBridge(private val onMediaUrl: (String) -> Unit) {
     @JavascriptInterface
-    fun onMediaUrl(url: String) {
-        onMediaUrl(url)
+    fun onMediaUrl(url: String?) {
+        val trimmed = url?.trim().orEmpty()
+        if (trimmed.length in 8..4096 &&
+            (trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true))
+        ) {
+            onMediaUrl(trimmed)
+        }
     }
 }
 
@@ -1802,6 +1808,11 @@ fun BrowserTab(
             setBackgroundColor(pageBackground.toArgb())
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                settings.safeBrowsingEnabled = true
+            }
             // 恒为 true：必须是 true onCreateWindow 才会被回调，放行与否由它里面定。
             settings.javaScriptCanOpenWindowsAutomatically = true
             settings.setSupportMultipleWindows(true)
@@ -1894,9 +1905,8 @@ fun BrowserTab(
                     if (prefs.getBoolean(PREF_ADBLOCK, true)) {
                         view?.evaluateJavascript(CLICK_GUARD_JS, null)
                     }
-                    // 遮罩脚本本页还没注过就补注一次（per-load 标志，注完置位；
-                    // onPageFinished 可能因 iframe 多次回调，标志防重复）。
-                    if (prefs.getBoolean(PREF_ADBLOCK, true) && prefs.getBoolean(PREF_OVERLAY_BLOCK, true) && !tab.overlayInjected) {
+                    // 遮罩脚本本页还没注过就补注一次（仅主框架回调时置位，避免 iframe 提前置位）。
+                    if (prefs.getBoolean(PREF_ADBLOCK, true) && prefs.getBoolean(PREF_OVERLAY_BLOCK, true) && !tab.overlayInjected && url == view?.url) {
                         tab.overlayInjected = true
                         view?.evaluateJavascript(OVERLAY_BLOCK_JS, null)
                     }
@@ -1955,6 +1965,14 @@ fun BrowserTab(
                         override fun onPageFinished(v: WebView?, url: String?) {
                             // 没被拦截又没触发 shouldOverrideUrlLoading 的兜底：
                             // 不留隐藏窗口，直接销毁临时 view。
+                            finishTemp()
+                        }
+
+                        override fun onReceivedError(
+                            v: WebView?,
+                            request: WebResourceRequest?,
+                            error: android.webkit.WebResourceError?
+                        ) {
                             finishTemp()
                         }
                     }

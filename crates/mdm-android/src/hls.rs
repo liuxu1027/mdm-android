@@ -58,9 +58,13 @@ async fn fetch_bytes(
     url: &str,
     range: Option<(u64, u64)>,
     referer: Option<&str>,
+    cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<(Vec<u8>, url::Url), String> {
     let mut last_err = String::new();
     for attempt in 1..=5 {
+        if cancel.map(|c| is_cancelled(c)).unwrap_or(false) {
+            return Err(ERR_CANCELLED.to_string());
+        }
         match fetch_bytes_once(client, url, range, referer).await {
             Ok((b, final_url)) => return Ok((b, final_url)),
             Err(e) => {
@@ -71,7 +75,12 @@ async fn fetch_bytes(
                 if attempt < 5 {
                     let wait = 1u64 << (attempt - 1); // 1、2、4、8 秒
                     log::warn!("[HLS] 请求失败，第 {attempt}/5 次重试 {url}: {last_err}（{wait} 秒后）");
-                    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                    for _ in 0..(wait * 5) {
+                        if cancel.map(|c| is_cancelled(c)).unwrap_or(false) {
+                            return Err(ERR_CANCELLED.to_string());
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
                 }
             }
         }
@@ -138,7 +147,10 @@ fn resolve(base: &url::Url, rel: &str) -> Result<url::Url, String> {
 }
 
 fn parse_iv(hex: &str) -> Result<[u8; 16], String> {
-    let h = hex.strip_prefix("0x").unwrap_or(hex);
+    let h = hex
+        .strip_prefix("0x")
+        .or_else(|| hex.strip_prefix("0X"))
+        .unwrap_or(hex);
     if h.len() != 32 {
         return Err(format!("IV 长度错误（应为 32 个十六进制字符）: {hex}"));
     }
@@ -268,6 +280,15 @@ impl PtsAdFilter {
             return true;
         }
         let Some(pts) = pts else {
+            if self.in_ad {
+                if self.discarded_secs + duration > 0.20 * self.total_secs {
+                    self.disabled = true;
+                    self.in_ad = false;
+                    return true;
+                }
+                self.discarded_secs += duration;
+                return false;
+            }
             return true;
         };
         if self.baseline.is_none() {
@@ -343,7 +364,7 @@ pub async fn download_hls(
     // （svip.xgplay1.com → xgplay1.dibgrt.com），分片、密钥都按最终地址拼；
     // 按原地址拼会去请求那个只做跳转的前端，拿 403 报过期。
     let (mut playlist, mut current_base) =
-        fetch_and_parse(client, &base, playlist_referer.as_deref()).await?;
+        fetch_and_parse(client, &base, playlist_referer.as_deref(), Some(cancel)).await?;
     let mut media_url = current_base.clone();
     let mut bandwidth: Option<u64> = None;
     for _ in 0..2 {
@@ -361,7 +382,7 @@ pub async fn download_hls(
                 // 变体请求的 Referer 用主列表地址；变体地址和后面的分片都按
                 // 变体请求的最终地址拼（第二层主列表里的清晰度地址也要按这层拼）。
                 let (p, final_url) =
-                    fetch_and_parse(client, &variant_url, Some(current_base.as_str())).await?;
+                    fetch_and_parse(client, &variant_url, Some(current_base.as_str()), Some(cancel)).await?;
                 media_url = final_url.clone();
                 current_base = final_url;
                 playlist = p;
@@ -389,8 +410,11 @@ pub async fn download_hls(
     // 去广告（设置里开）：同一列表再拉一次，两次不一样的分片就是服务器
     // 动态插进去的广告，跳过不下。两次一致就不过滤；差异太多（超过 10%）
     // 说明列表对不上，也不过滤，全部下载，宁可多下也不错下。
+    let mut orig_seqs: Vec<u64> = (0..media.segments.len())
+        .map(|i| media.media_sequence + i as u64)
+        .collect();
     if remove_ads {
-        match fetch_and_parse(client, &media_url, Some(media_url.as_str())).await {
+        match fetch_and_parse(client, &media_url, Some(media_url.as_str()), Some(cancel)).await {
             Ok((Playlist::MediaPlaylist(second), _)) => {
                 let urls2: HashSet<String> = second
                     .segments
@@ -408,11 +432,18 @@ pub async fn download_hls(
                     })
                     .count();
                 if removed > 0 && removed * 10 <= before {
+                    let mut idx = 0usize;
                     media.segments.retain(|s| {
-                        resolve(&media_url, &s.uri)
+                        let keep = resolve(&media_url, &s.uri)
                             .map(|u| urls2.contains(&u.to_string()))
-                            .unwrap_or(true)
+                            .unwrap_or(true);
+                        if !keep {
+                            orig_seqs[idx] = u64::MAX;
+                        }
+                        idx += 1;
+                        keep
                     });
+                    orig_seqs.retain(|&seq| seq != u64::MAX);
                     log::info!("[HLS] 去广告：跳过 {removed} 个广告分片（共 {before} 个）");
                 } else if removed > 0 {
                     // 差异太多说明两次列表对不上：不动原来的列表，全部下载。
@@ -464,13 +495,22 @@ pub async fn download_hls(
     let mut plans: Vec<SegPlan> = Vec::with_capacity(media.segments.len());
     for (i, seg) in media.segments.iter().enumerate() {
         let url = resolve(&media_url, &seg.uri)?;
-        let range = seg.byte_range.as_ref().map(|br| {
-            let start = br
-                .offset
-                .unwrap_or_else(|| range_end.get(&url.to_string()).copied().unwrap_or(0));
-            range_end.insert(url.to_string(), start + br.length);
-            (start, start + br.length - 1)
-        });
+        let range = match &seg.byte_range {
+            Some(br) => {
+                if br.length == 0 {
+                    return Err("BYTERANGE 长度不能为 0".to_string());
+                }
+                let start = br
+                    .offset
+                    .unwrap_or_else(|| range_end.get(&url.to_string()).copied().unwrap_or(0));
+                let end = start
+                    .checked_add(br.length - 1)
+                    .ok_or_else(|| "BYTERANGE 范围溢出".to_string())?;
+                range_end.insert(url.to_string(), start + br.length);
+                Some((start, end))
+            }
+            None => None,
+        };
         // 分片声明了密钥就更新当前密钥（换密钥、中途变明文都在这里处理）。
         if let Some(k) = &seg.key {
             match k.method {
@@ -488,6 +528,7 @@ pub async fn download_hls(
                                 &key_url,
                                 None,
                                 Some(media_url.as_str()),
+                                Some(cancel),
                             )
                             .await?;
                             let b = normalize_key(b)?;
@@ -510,7 +551,7 @@ pub async fn download_hls(
         // 没声明密钥的分片沿用当前密钥；IV 有显式的就用显式的，没有按分片序号算。
         let key = match &current_key {
             Some((key_bytes, explicit_iv)) => {
-                let seq = media.media_sequence + i as u64;
+                let seq = orig_seqs[i];
                 let iv = match explicit_iv {
                     Some(iv) => *iv,
                     None => seq_iv(seq),
@@ -640,9 +681,16 @@ pub async fn download_hls(
             let key = plan.key.clone();
             let want_pts = remove_ads;
             let seg_referer = media_url_str.clone();
+            let seg_cancel = Arc::clone(cancel);
             set.spawn(async move {
-                let (mut data, _) =
-                    fetch_bytes(&client, &url, range, Some(seg_referer.as_str())).await?;
+                let (mut data, _) = fetch_bytes(
+                    &client,
+                    &url,
+                    range,
+                    Some(seg_referer.as_str()),
+                    Some(&seg_cancel),
+                )
+                .await?;
                 if let Some((key_bytes, iv)) = key {
                     data = decrypt_aes128(&key_bytes, &iv, data)?;
                 }
@@ -651,6 +699,21 @@ pub async fn download_hls(
             });
         }
         if is_cancelled(cancel) {
+            let _ = out.flush().await;
+            if next_to_write > start_idx {
+                let _ = tokio::fs::write(
+                    &progress_file,
+                    format!(
+                        "{}\n{}\n{}\n{}\n{}",
+                        playlist_url,
+                        plans.len(),
+                        next_to_write,
+                        pts_filter.baseline.map(|b| b.to_string()).unwrap_or_default(),
+                        pts_filter.discarded_secs
+                    ),
+                )
+                .await;
+            }
             return Err(ERR_CANCELLED.to_string());
         }
         match set.join_next().await {
@@ -659,6 +722,21 @@ pub async fn download_hls(
                 // 按顺序写出所有能写的分片。
                 while let Some((data, pts)) = buffered.remove(&next_to_write) {
                     if is_cancelled(cancel) {
+                        let _ = out.flush().await;
+                        if next_to_write > start_idx {
+                            let _ = tokio::fs::write(
+                                &progress_file,
+                                format!(
+                                    "{}\n{}\n{}\n{}\n{}",
+                                    playlist_url,
+                                    plans.len(),
+                                    next_to_write,
+                                    pts_filter.baseline.map(|b| b.to_string()).unwrap_or_default(),
+                                    pts_filter.discarded_secs
+                                ),
+                            )
+                            .await;
+                        }
                         return Err(ERR_CANCELLED.to_string());
                     }
                     // PTS 去广告（只在开了去广告时）：时间戳突然掉回 0 附近
@@ -723,8 +801,42 @@ pub async fn download_hls(
                     }
                 }
             }
-            Some(Ok(Err(e))) => return Err(e),
-            Some(Err(e)) => return Err(format!("分片任务异常: {e}")),
+            Some(Ok(Err(e))) => {
+                let _ = out.flush().await;
+                if next_to_write > start_idx {
+                    let _ = tokio::fs::write(
+                        &progress_file,
+                        format!(
+                            "{}\n{}\n{}\n{}\n{}",
+                            playlist_url,
+                            plans.len(),
+                            next_to_write,
+                            pts_filter.baseline.map(|b| b.to_string()).unwrap_or_default(),
+                            pts_filter.discarded_secs
+                        ),
+                    )
+                    .await;
+                }
+                return Err(e);
+            }
+            Some(Err(e)) => {
+                let _ = out.flush().await;
+                if next_to_write > start_idx {
+                    let _ = tokio::fs::write(
+                        &progress_file,
+                        format!(
+                            "{}\n{}\n{}\n{}\n{}",
+                            playlist_url,
+                            plans.len(),
+                            next_to_write,
+                            pts_filter.baseline.map(|b| b.to_string()).unwrap_or_default(),
+                            pts_filter.discarded_secs
+                        ),
+                    )
+                    .await;
+                }
+                return Err(format!("分片任务异常: {e}"));
+            }
             None => break,
         }
     }
@@ -741,8 +853,9 @@ async fn fetch_and_parse(
     client: &reqwest::Client,
     url: &url::Url,
     referer: Option<&str>,
+    cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<(Playlist, url::Url), String> {
-    let (bytes, final_url) = fetch_bytes(client, url.as_str(), None, referer).await?;
+    let (bytes, final_url) = fetch_bytes(client, url.as_str(), None, referer, cancel).await?;
     let playlist =
         m3u8_rs::parse_playlist_res(&bytes).map_err(|e| format!("解析播放列表失败 {url}: {e}"))?;
     Ok((playlist, final_url))

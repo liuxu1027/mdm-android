@@ -1,10 +1,12 @@
 package com.mdm.android.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Environment
@@ -17,7 +19,10 @@ import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.mdm_android.DownloadEngine
 import uniffi.mdm_android.DownloadState
@@ -248,22 +253,42 @@ class DownloadForegroundService : Service(), ProgressListener {
     // 进度通知节流：引擎每来一次进度回调就调一次 notify，21 分钟刷了 1579 次，
     // 峰值 22 次/秒，系统 Shedding 16 次还拖慢进度显示。最多 1 秒发一次，
     // 每次发都带最新进度；任务清零或到 100% 立刻发，结束状态不延迟。
+    private var idleStopJob: Job? = null
+
     private fun refreshNotification() {
         val active = EngineRegistry.tasks.value.filter { it.state == DownloadState.DOWNLOADING }
         if (active.isEmpty()) {
             lastNotificationMs = SystemClock.elapsedRealtime()
             updateNotification("暂无活动下载任务", 0, false)
+            scheduleIdleStop()
             return
         }
-        val total = active.sumOf { it.totalBytes.toLong() }
-        val done = active.sumOf { it.downloadedBytes.toLong() }
-        val progress = if (total > 0) ((done * 100) / total).toInt().coerceIn(0, 100) else 0
+        idleStopJob?.cancel()
+        idleStopJob = null
+        val known = active.filter { it.totalBytes > 0u }
+        val total = known.sumOf { it.totalBytes.toLong() }
+        val done = known.sumOf { it.downloadedBytes.toLong() }
+        val progress = if (total > 0L) ((done * 100L) / total).toInt().coerceIn(0, 100) else 0
         val now = SystemClock.elapsedRealtime()
         if (progress >= 100 || now - lastNotificationMs >= 1000L) {
             lastNotificationMs = now
-            updateNotification("正在下载 ${active.size} 个任务", progress, total == 0L)
+            updateNotification("正在下载 ${active.size} 个任务", progress, total <= 0L)
         }
         // 没满 1 秒：跳过这一次，下一次回调会带最新进度再发
+    }
+
+    private fun scheduleIdleStop() {
+        if (idleStopJob?.isActive == true) return
+        idleStopJob = serviceScope.launch {
+            delay(15_000L)
+            val stillEmpty = EngineRegistry.tasks.value.none {
+                it.state == DownloadState.DOWNLOADING || it.state == DownloadState.QUEUED
+            }
+            if (stillEmpty) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
     }
 
     private fun checkYoutubeDLUpdates() {
@@ -309,14 +334,16 @@ class DownloadForegroundService : Service(), ProgressListener {
     }
 
     private fun startForegroundCompat(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
         }
     }
 
@@ -352,11 +379,14 @@ class DownloadForegroundService : Service(), ProgressListener {
     }
 
     override fun onDestroy() {
+        idleStopJob?.cancel()
         youtubeManager?.shutdown()
         if (::taskStore.isInitialized) {
             runCatching { taskStore.saveNow(EngineRegistry.tasks.value) }
+            runCatching { taskStore.close() }
         }
         engine?.setListener(null)
+        EngineRegistry.detach()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -399,7 +429,14 @@ class DownloadForegroundService : Service(), ProgressListener {
 
         /** 是否有“所有文件访问权限”（Android 11+）。 */
         fun hasAllFilesAccess(context: Context): Boolean =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) Environment.isExternalStorageManager() else false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Environment.isExternalStorageManager()
+            } else {
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE
+                ) == PackageManager.PERMISSION_GRANTED
+            }
 
         /** 下载保存目录；无权限时回落至应用私有目录。 */
         fun resolveDownloadDir(context: Context): File {

@@ -233,8 +233,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private set
 
     /** 下载保存目录（只读展示）。 */
-    val downloadDir: String =
+    var downloadDir by mutableStateOf(
         DownloadForegroundService.resolveDownloadDir(application).absolutePath
+    )
+        private set
 
     fun ensureServiceStarted() {
         val ctx = getApplication<Application>()
@@ -375,6 +377,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val v = if (value == "private") "private" else "public"
         downloadLocation = v
         prefs.edit().putString("download_location", v).apply()
+        downloadDir = DownloadForegroundService.resolveDownloadDir(getApplication()).absolutePath
     }
 
     /**
@@ -614,14 +617,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val intent = Intent(ctx, DownloadForegroundService::class.java).apply {
             action = DownloadForegroundService.ACTION_EXIT
         }
-        ContextCompat.startForegroundService(ctx, intent)
+        ctx.stopService(intent)
     }
 
     fun pause(id: String) {
         if (tasks.value.firstOrNull { it.id == id }?.kind == DownloadKind.YOUTUBE) {
             sendYoutubeTaskAction(DownloadForegroundService.ACTION_PAUSE_YOUTUBE, id)
         } else {
-            runCatching { EngineRegistry.engine?.pauseTask(id) }
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { EngineRegistry.engine?.pauseTask(id) }
+            }
         }
     }
 
@@ -629,7 +634,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (tasks.value.firstOrNull { it.id == id }?.kind == DownloadKind.YOUTUBE) {
             sendYoutubeTaskAction(DownloadForegroundService.ACTION_RESUME_YOUTUBE, id)
         } else {
-            runCatching { EngineRegistry.engine?.resumeTask(id) }
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { EngineRegistry.engine?.resumeTask(id) }
+            }
         }
     }
 
@@ -662,7 +669,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // 删除失败要告诉用户，不再悄悄没反应（磁力任务正在下载时删，引擎里会话移除会失败）。
                 val result = runCatching { EngineRegistry.engine?.removeTask(id, deleteFiles) }
                 result.onFailure { error ->
-                    batchMessage = "删除失败：${error.message?.take(80)?.ifBlank { null } ?: "请重试"}"
+                    withContext(Dispatchers.Main) {
+                        batchMessage = "删除失败：${error.message?.take(80)?.ifBlank { null } ?: "请重试"}"
+                    }
                 }
                 // 只有引擎删成功了，才清掉前面拷到应用私有目录的那份种子文件副本
                 // （mdm 自己拷的副本，不是用户的文件；只清 torrent-files 目录下的）。
