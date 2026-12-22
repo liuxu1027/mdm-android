@@ -7,6 +7,7 @@ use tokio::runtime::Runtime;
 use uuid::Uuid;
 
 use mdm_engine::download::{Destination, Options, Request, State as EngineState};
+use mdm_torrent::public_trackers;
 use mdm_torrent::{Config as TorrentConfig, Phase as TorrentPhase, Source, Torrents};
 
 mod hls;
@@ -239,6 +240,44 @@ impl Drop for TorrentLoopGuard {
             set.remove(&self.id);
         }
     }
+}
+
+/// 内置公共 tracker（取自 ngosang/trackerslist 的 best 列表，2026-12-22 核对）：
+/// 很多磁力只带 UDP tracker 或干脆不带，找 peer 全靠 DHT。手机在 TUN 代理下
+/// UDP（DHT/UDP tracker/uTP）常被吞，只剩 HTTP tracker + TCP peer 能通，
+/// 所以这里 HTTP/HTTPS 和 UDP 混着给：代理开着靠 HTTP 的，关了 UDP 的也帮忙。
+/// 私有种子（private flag）由上游 add_to 自动跳过，不往公共 tracker 报。
+const PUBLIC_TRACKERS: &[&str] = &[
+    "http://tracker.dler.com:6969/announce",
+    "http://tracker.dler.org:6969/announce",
+    "https://tracker.aburaya.live:443/announce",
+    "https://track3r.site:443/announce",
+    "https://t1.hloli.org:443/announce",
+    "http://tracker.edkj.club:6969/announce",
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://tracker.qu.ax:6969/announce",
+];
+
+fn public_tracker_list() -> Vec<String> {
+    PUBLIC_TRACKERS.iter().map(|t| t.to_string()).collect()
+}
+
+/// 给磁力链接补上内置公共 tracker（已有的不重复加），取元数据阶段就能用上。
+fn magnet_with_public_trackers(uri: &str) -> String {
+    let mut out = uri.trim().to_string();
+    for tracker in PUBLIC_TRACKERS {
+        let encoded: String =
+            url::form_urlencoded::byte_serialize(tracker.as_bytes()).collect();
+        if out.contains(&encoded) || out.contains(tracker) {
+            continue;
+        }
+        out.push_str(if out.contains('?') { "&tr=" } else { "?tr=" });
+        out.push_str(&encoded);
+    }
+    out
 }
 
 /// Lazily start the shared BitTorrent session (or return the running one).
@@ -1837,6 +1876,12 @@ impl DownloadEngine {
 
     /// Fetch a magnet's metadata, add it to the BT session, and poll its stats.
     fn run_torrent(&self, task_id: String, src: Source, files: Option<Vec<u32>>) {
+        // 磁力先补公共 tracker 再取元数据：只带 UDP tracker / 无 tracker 的磁力
+        // 在 TUN 代理下 DHT 和 UDP 都不通，不补 HTTP tracker 就永远找不到 peer。
+        let src = match src {
+            Source::Magnet(uri) => Source::Magnet(magnet_with_public_trackers(&uri)),
+            other => other,
+        };
         let tasks = Arc::clone(&self.tasks);
         let listener = Arc::clone(&self.listener);
         let hashes = Arc::clone(&self.torrent_hashes);
@@ -1891,6 +1936,24 @@ impl DownloadEngine {
             }
 
             log::info!("正在获取种子信息…");
+            // 取元数据最长等 120 秒，期间界面上毫无动静像卡死。30 秒还没拿到
+            // 就先在任务行上挂一句提示，拿到后清掉。
+            {
+                let tasks = Arc::clone(&tasks);
+                let listener = Arc::clone(&listener);
+                let task_id = task_id.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    update_task(&tasks, &listener, &task_id, |t| {
+                        if t.state == DownloadState::Downloading && t.total_bytes == 0 {
+                            t.error_message = Some(
+                                "正在找 peer 取种子信息…若一直不动，多半代理拦截了 UDP 或种子无源"
+                                    .to_string(),
+                            );
+                        }
+                    });
+                });
+            }
             let meta = match session
                 .metadata(&src, Duration::from_secs(120), None)
                 .await
@@ -1898,20 +1961,39 @@ impl DownloadEngine {
                 Ok(m) => m,
                 Err(e) => {
                     log::error!("获取种子信息失败: {e}");
-                    fail_task(&tasks, &listener, &task_id, format!("获取种子信息失败: {e}"));
+                    fail_task(
+                        &tasks,
+                        &listener,
+                        &task_id,
+                        format!(
+                            "获取种子信息失败: {e}。可能无源，或代理拦截了 UDP（DHT/UDP tracker），可关代理或把 mdm 排除出代理再试"
+                        ),
+                    );
                     return;
                 }
             };
             log::info!("已获取种子信息: {} ({} 字节)", meta.name, meta.total());
             let folder = meta.folder_in(&download_dir);
             update_task(&tasks, &listener, &task_id, |t| {
+                t.error_message = None;
                 t.title = meta.name.clone();
                 t.save_path = folder.to_string_lossy().to_string();
                 t.total_bytes = meta.total();
             });
 
+            // 下载阶段同样补公共 tracker（私有种子上游自动跳过）；
+            // 取元数据时已经遇到的 peer 直接传进去，不要扔掉重新找——
+            // UDP 不通时第二轮发现很可能一个 peer 都找不到，任务就一直不动。
+            let torrent_bytes = public_trackers::add_to(&meta.torrent, &public_tracker_list())
+                .unwrap_or_else(|| meta.torrent.clone());
             let hash = match session
-                .add(&meta.torrent, &download_dir, files_usize, vec![], false)
+                .add(
+                    &torrent_bytes,
+                    &download_dir,
+                    files_usize,
+                    meta.peers.clone(),
+                    false,
+                )
                 .await
             {
                 Ok(h) => h,
@@ -1934,6 +2016,8 @@ impl DownloadEngine {
             }
 
             let mut polls: u64 = 0;
+            // 无 peer 计时：长时间 0 peer 就在任务行上给提示，别让用户干等猜。
+            let mut no_peer_since: Option<std::time::Instant> = None;
             loop {
                 let state = tasks
                     .lock()
@@ -1981,6 +2065,26 @@ impl DownloadEngine {
                             _ => None,
                         };
                         let err = stats.error.clone();
+                        // 60 秒没连上任何 peer：多半是代理吞了 UDP（DHT/UDP tracker
+                        // 全灭）或种子无源。提示写进 error_message 显示在任务行上，
+                        // 连上 peer 后自动清掉。只在真下载状态提示，排队/暂停不算。
+                        let stall_hint = if stats.peers_live == 0
+                            && stats.down_speed == 0.0
+                            && terminal.is_none()
+                            && state == DownloadState::Downloading
+                        {
+                            let since = *no_peer_since
+                                .get_or_insert_with(std::time::Instant::now);
+                            (since.elapsed() >= Duration::from_secs(60)).then(|| {
+                                "暂无 peer：可能代理拦截了 UDP（DHT/UDP tracker），或种子无源；可关代理/排除 mdm 后重试"
+                                    .to_string()
+                            })
+                        } else {
+                            if stats.peers_live > 0 {
+                                no_peer_since = None;
+                            }
+                            None
+                        };
                         update_task(&tasks, &listener, &task_id, |t| {
                             t.downloaded_bytes = stats.done;
                             t.total_bytes = stats.total;
@@ -1997,6 +2101,19 @@ impl DownloadEngine {
                                 }
                                 if state == DownloadState::Completed {
                                     t.speed_bytes_per_sec = 0;
+                                }
+                            }
+                            if terminal.is_none() {
+                                // 有提示就挂上；连上 peer（stall_hint 变 None 且
+                                // peers>0）时清掉，别让旧提示一直挂着。
+                                if stall_hint.is_some() {
+                                    t.error_message = stall_hint.clone();
+                                } else if stats.peers_live > 0
+                                    && t.error_message
+                                        .as_deref()
+                                        .is_some_and(|m| m.starts_with("暂无 peer"))
+                                {
+                                    t.error_message = None;
                                 }
                             }
                         });

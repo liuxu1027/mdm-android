@@ -121,6 +121,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         magnetPickerState = null
     }
 
+    /** 拉起前台服务并等引擎 attach（空闲自停/刚启动时 engine 为 null）。 */
+    private suspend fun awaitEngine(): uniffi.mdm_android.DownloadEngine {
+        EngineRegistry.engine?.let { return it }
+        ensureServiceStarted()
+        repeat(100) {
+            delay(100L)
+            EngineRegistry.engine?.let { return it }
+        }
+        error("下载引擎启动超时，请重试")
+    }
+
     /** 文件选择对话框里点“开始下载”：带选中索引进下载。 */
     fun confirmMagnetDownload(magnet: String, files: List<UInt>, planned: Boolean = false) {
         magnetPickerState = null
@@ -177,8 +188,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         magnetPickerState = MagnetPickerUiState.Loading
         magnetPickerJob = viewModelScope.launch {
             try {
+                // 引擎只活在前台服务里：无活动任务 15 秒空闲自停后 engine 被 detach，
+                // 界面还开着时直接读就是 null。先拉起服务，等引擎 attach 再解析。
+                val engine = awaitEngine()
                 val metadata = withContext(Dispatchers.IO) {
-                    val engine = EngineRegistry.engine ?: error("下载引擎尚未启动")
                     engine.fetchTorrentFileMetadata(path)
                 }
                 if (metadata.files.size <= 1) {
