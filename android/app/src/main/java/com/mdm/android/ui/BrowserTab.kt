@@ -831,6 +831,21 @@ private fun isWhitelisted(url: String, prefs: SharedPreferences): Boolean {
     return list.any { host == it || host.endsWith(".$it") }
 }
 
+/**
+ * YouTube 豁免点击守卫（CLICK_GUARD_JS）：整页是 ytm-* 自定义元素，
+ * 视频卡片缩略图是 absolute 定位的 img/透明覆盖层，点击穿透逻辑会把
+ * 它误判成盖住链接的透明点击层，pointerdown 拦下真点击、抬手补发
+ * 合成 click；YouTube 的 SPA 导航不认这个合成 click，随后真实 click
+ * 又被防重复窗口吞掉，表现就是点其他视频没反应。YouTube 本身没有
+ * 网盘式点击劫持，豁免注入；域名拦截（shouldBlockUrl）不受影响，
+ * 广告域名照常拦。脚本内另有一道同名检查兜底重定向落点。
+ */
+private fun isClickGuardExempt(url: String): Boolean {
+    val host = hostOf(url) ?: return false
+    return host == "youtu.be" || host == "youtube.com" || host.endsWith(".youtube.com") ||
+        host == "youtube-nocookie.com" || host.endsWith(".youtube-nocookie.com")
+}
+
 /** 自定义源存取（item 40）：PREF_CUSTOM_SOURCES，JSON 数组，每项 {"id", "n": 名称, "u": 地址, "e": 开关}。 */
 private fun loadCustomSources(prefs: SharedPreferences): List<CustomFilterSource> {
     val raw = prefs.getString(PREF_CUSTOM_SOURCES, "") ?: return emptyList()
@@ -1197,6 +1212,13 @@ private val CLICK_GUARD_JS = """
 (function () {
   try {
     if (window.__mdmClickGuardInstalled) return;
+    // YouTube 豁免（与 Kotlin 侧 isClickGuardExempt 同规则）：注入时机
+    // 可能落在重定向前的旧页上下文，落点再判一次，SPA 点击不被吃。
+    var guardHost = (location.hostname || '').toLowerCase();
+    if (guardHost === 'youtu.be' || guardHost === 'youtube.com' ||
+        guardHost.slice(-12) === '.youtube.com' ||
+        guardHost === 'youtube-nocookie.com' ||
+        guardHost.slice(-21) === '.youtube-nocookie.com') return;
     window.__mdmClickGuardInstalled = true;
 
     var lastSafeGesture = 0;
@@ -1226,6 +1248,9 @@ private val CLICK_GUARD_JS = """
     function hasVisibleContent(el) {
       try {
         if ((el.innerText || '').trim().length > 0) return true;
+        // 元素本身就是媒体也算有内容：只查子元素会把 absolute 定位的
+        // 缩略图 img 误判成透明点击层（YouTube 视频卡片正是这种结构）。
+        if (/^(img|video|audio|canvas|svg|iframe)$/.test((el.tagName || '').toLowerCase())) return true;
         return !!el.querySelector('img,video,audio,canvas,svg,input,select,textarea,button,iframe');
       } catch (e) { return true; }
     }
@@ -1385,6 +1410,13 @@ private val CLICK_GUARD_JS = """
         var clickable = p.target.closest ?
           (p.target.closest('a,button,[role="button"],[role="link"],[onclick]') || p.target) :
           p.target;
+        // 目标是包着链接的容器时 closest 向上找不到 a，合成 click 点在
+        // 容器上 SPA 站点不认、真实 click 又被吞，等于没点。退而点
+        // 容器里的第一个链接。
+        if (clickable === p.target && p.target.querySelector) {
+          var innerLink = p.target.querySelector('a[href]');
+          if (innerLink) clickable = innerLink;
+        }
         clickable.click();
       } catch (e) {}
     }, true);
@@ -2236,7 +2268,8 @@ fun BrowserTab(
                         tab.resetFoundForNewPage()
                     }
                     if (prefs.getBoolean(PREF_ADBLOCK, true) &&
-                        !isWhitelisted(url.orEmpty(), prefs)) {
+                        !isWhitelisted(url.orEmpty(), prefs) &&
+                        !isClickGuardExempt(url.orEmpty())) {
                         view?.evaluateJavascript(CLICK_GUARD_JS, null)
                     }
                     if (prefs.getBoolean(PREF_ADBLOCK, true) && prefs.getBoolean(PREF_OVERLAY_BLOCK, true)) {
@@ -2269,7 +2302,8 @@ fun BrowserTab(
                     // 点击层防护：补注确保页面加载完成后也生效（脚本自身防重复）。
                     // 白名单站不注：用户加白就是要它原样工作（含跨域弹窗）。
                     if (prefs.getBoolean(PREF_ADBLOCK, true) &&
-                        !isWhitelisted(url.orEmpty(), prefs)) {
+                        !isWhitelisted(url.orEmpty(), prefs) &&
+                        !isClickGuardExempt(url.orEmpty())) {
                         view?.evaluateJavascript(CLICK_GUARD_JS, null)
                     }
                     // 遮罩脚本本页还没注过就补注一次（仅主框架回调时置位，避免 iframe 提前置位）。
