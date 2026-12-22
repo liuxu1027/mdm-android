@@ -205,8 +205,11 @@ private fun MainScreenContent(viewModel: MainViewModel) {
         onDispose { context.unregisterReceiver(receiver) }
     }
     val hasActiveDownload = tasks.any { it.state == DownloadState.DOWNLOADING }
+    // 新建对话框勾了计划队列再选 .torrent 文件时，标记先存这里，选完文件带上。
+    var pendingTorrentPlanned by remember { mutableStateOf(false) }
     val torrentFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) viewModel.addTorrentFile(uri)
+        if (uri != null) viewModel.addTorrentFile(uri, pendingTorrentPlanned)
+        pendingTorrentPlanned = false
     }
     val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
         val operation = pendingFileOperation
@@ -279,8 +282,13 @@ private fun MainScreenContent(viewModel: MainViewModel) {
     // 打开应用时列表里本来就全是已完成的老任务，不会误触发；暂停/失败的任务不算“还有任务”，不挡退出。
     // 注意：不能用“见过下载中”来触发——下载太快、界面还没看到下载中就下完了，
     // 或者下完时应用不在前台，触发条件就丢了，而且再也不会补。
+    // 用户活跃时不退（2026-12-22 反馈太激进）：正在浏览器页（selectedTab == 4）或有弹窗开着，
+    // 说明人还在用，下完也不自动退出；前台服务空闲自停照常只停服务、不退界面。
+    // 在浏览器页期间下完的任务，离开浏览器后不会补退，等下一个任务完成再触发。
     var previousTaskStates by remember { mutableStateOf<Map<String, DownloadState>>(emptyMap()) }
     var pendingAutoClose by remember { mutableStateOf(false) }
+    val userActive = selectedTab == 4 || showAddDialog || showSettings ||
+        showStorageDialog || showExitConfirm || selectedTaskId != null || pendingRemoveId != null
     LaunchedEffect(tasks) {
         val currentStates = tasks.associate { it.id to it.state }
         val justFinished = tasks.any {
@@ -295,9 +303,13 @@ private fun MainScreenContent(viewModel: MainViewModel) {
         }
         if (hasPending) {
             pendingAutoClose = false
-        } else if (justFinished) {
+        } else if (justFinished && !userActive) {
             pendingAutoClose = true
         }
+    }
+    // 已武装的 5 秒等待期间用户切到浏览器页/打开弹窗，取消这次自动退出。
+    LaunchedEffect(userActive) {
+        if (userActive) pendingAutoClose = false
     }
     LaunchedEffect(pendingAutoClose) {
         if (pendingAutoClose) {
@@ -307,7 +319,7 @@ private fun MainScreenContent(viewModel: MainViewModel) {
                 it.state == DownloadState.DOWNLOADING ||
                     it.state == DownloadState.QUEUED
             }
-            if (stillClear) doExit()
+            if (stillClear && !userActive) doExit()
             pendingAutoClose = false
         }
     }
@@ -362,18 +374,19 @@ private fun MainScreenContent(viewModel: MainViewModel) {
     // 添加链接的统一提交逻辑（添加对话框与解析页媒体流输入框共用）：
     // 单条 YouTube 走解析、单条 ppnix 剧集页走剧集解析、其余走批量添加；
     // 裸 info-hash 先补成 magnet:? 链接。
-    val submitLink: (String, String?, Int?, Int?, String?) -> Unit = { link, name, height, audio, referer ->
+    val submitLink: (String, String?, Int?, Int?, String?, Boolean) -> Unit =
+        { link, name, height, audio, referer, planned ->
         val lines = link.lines().map { normalizeMagnetHash(it.trim()) }.filter { it.isNotEmpty() }
         when {
             lines.size == 1 && isYouTubePageLink(lines[0]) -> {
-                viewModel.addLink(lines[0], name, height, audio, referer = referer)
+                viewModel.addLink(lines[0], name, height, audio, referer = referer, planned = planned)
             }
             lines.size == 1 && isPpnixSeriesPage(lines[0]) -> {
                 Toast.makeText(context, "正在读取剧集信息…", Toast.LENGTH_SHORT).show()
-                viewModel.resolveSeriesPage(lines[0])
+                viewModel.resolveSeriesPage(lines[0], planned)
             }
             else -> {
-                val result = viewModel.addLinks(lines.joinToString("\n"), name, referer)
+                val result = viewModel.addLinks(lines.joinToString("\n"), name, referer, planned)
                 val skipped = result.skippedYoutube + result.skippedSeries
                 if (result.added > 0 || skipped > 0) {
                     val message = buildString {
@@ -568,7 +581,7 @@ private fun MainScreenContent(viewModel: MainViewModel) {
                         viewModel.startMagnetPicker(normalizeMagnetHash(magnet))
                         selectedTab = 0
                     },
-                    onSubmitMediaLink = { link -> submitLink(link, null, null, null, null) },
+                    onSubmitMediaLink = { link -> submitLink(link, null, null, null, null, false) },
                     onOpenAddDialog = { showAddDialog = true }
                 )
                 3 -> StatsTab(viewModel = viewModel, tasks = tasks)
@@ -584,8 +597,10 @@ private fun MainScreenContent(viewModel: MainViewModel) {
                 BrowserTab(
                     lastUrl = browserUrl,
                     onUrlChange = { browserUrl = it },
-                    onSubmitLink = { link, name -> submitLink(link, name, null, null, browserUrl) },
-                    visible = selectedTab == 4
+                    onSubmitLink = { link, name -> submitLink(link, name, null, null, browserUrl, false) },
+                    existingTaskUrls = remember(tasks) { tasks.map { it.sourceUrl }.toSet() },
+                    visible = selectedTab == 4,
+                    youtubeEnabled = YoutubeRuntime.youtubeEnabled
                 )
             }
         }
@@ -595,12 +610,13 @@ private fun MainScreenContent(viewModel: MainViewModel) {
         AddLinkDialog(
             youtubeEnabled = YoutubeRuntime.youtubeEnabled,
             onDismiss = { showAddDialog = false },
-            onPickTorrentFile = {
+            onPickTorrentFile = { planned ->
                 showAddDialog = false
+                pendingTorrentPlanned = planned
                 torrentFilePicker.launch(arrayOf("application/x-bittorrent"))
             },
-            onConfirm = { link, name, height, audio ->
-                submitLink(link, name, height, audio, null)
+            onConfirm = { link, name, height, audio, planned ->
+                submitLink(link, name, height, audio, null, planned)
                 showAddDialog = false
             }
         )
@@ -675,8 +691,8 @@ private fun MainScreenContent(viewModel: MainViewModel) {
             files = picker.metadata.files,
             onDismiss = { viewModel.dismissMagnetPicker() },
             onConfirm = {
-                if (picker.isTorrentFile) viewModel.confirmTorrentDownload(picker.source, it)
-                else viewModel.confirmMagnetDownload(picker.source, it)
+                if (picker.isTorrentFile) viewModel.confirmTorrentDownload(picker.source, it, picker.planned)
+                else viewModel.confirmMagnetDownload(picker.source, it, picker.planned)
             }
         )
     }
@@ -1209,7 +1225,8 @@ private fun QueuesTab(viewModel: MainViewModel) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("顺序队列（FIFO）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     Text(
-                        "先到先得：任务按添加顺序自动启动，超过并行数的在后面排队等待。",
+                        "先到先得：任务按添加顺序自动启动，超过并行数的在后面排队等待。" +
+                            "新建时勾“加入计划队列”的任务先扣在这里，点下面“开始队列”才放行。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1297,6 +1314,36 @@ private fun QueuesTab(viewModel: MainViewModel) {
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                    // 计划队列：新建时勾“加入计划队列”的任务排在这里，不立即下载；
+                    // 点“开始队列”全部放行，或点单个任务的播放只放行它一个。
+                    // 放行后仍受最大并行下载数限制，超出的继续排队依次启动。
+                    val queuedTasks = tasks.filter { it.state == DownloadState.QUEUED }
+                    if (queuedTasks.isNotEmpty()) {
+                        Button(
+                            onClick = { viewModel.startPlannedQueue() },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("开始队列（${queuedTasks.size} 个排队任务）") }
+                        queuedTasks.forEach { task ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    task.title,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(
+                                    onClick = { viewModel.resume(task.id) },
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = "开始这个任务")
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1618,8 +1665,8 @@ private fun FormatChip(label: String) {
 /**
  * 统计标签（AI Studio 网页版 Prism 样式）：KPI 卡 + 速度趋势折线 + 类型环形 +
  * 7 天柱状 + 协议分布 + 下载热力图 + 快捷限速。
- * 只画真实数据：KPI 来自任务列表与每日累计存储；速度趋势是本页可见期间每 2 秒的
- * 实时采样；柱状图与热力图读 SharedPreferences 里的每日累计（从本版开始积累，
+ * 只画真实数据：KPI 来自任务列表与每日累计存储；速度趋势是 ViewModel 每 2 秒的
+ * 常驻采样（切标签页不丢）；柱状图与热力图读 SharedPreferences 里的每日累计（从本版开始积累，
  * 一开始全是 0 就如实显示 0）；没有上周期数据，不写“较上一周期”对比；没有 FTP，不列 FTP。
  * 上一版的“分类流量”文字卡由下面的环形图与协议分布代替（同一份数据）。
  */
@@ -1644,18 +1691,8 @@ private fun StatsTab(viewModel: MainViewModel, tasks: List<DownloadTask>) {
     val kpiFiles = snapshot.days.sumOf { it.count } +
         tasks.count { it.downloadedBytes > 0uL && it.id !in countedIds }
     val heatDays = remember(tasks) { readDailySnapshot(context, 49).days }
-    // 速度趋势：本页可见期间每 2 秒采一次总速度，保留最近 60 个点（约 2 分钟）。
-    val speedSamples = remember { mutableStateListOf<Long>() }
-    val currentTasks by rememberUpdatedState(tasks)
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(2000)
-            val total = currentTasks.filter { it.state == DownloadState.DOWNLOADING }
-                .sumOf { it.speedBytesPerSec.toLong() }
-            speedSamples.add(total)
-            if (speedSamples.size > 60) speedSamples.removeAt(0)
-        }
-    }
+    // 速度趋势采样在 ViewModel 里常驻（切标签页不丢），本页只读。
+    val speedSamples = viewModel.speedSamples
     val barDays = if (statsRange == 0) snapshot.days.takeLast(30) else snapshot.days
     val barTitle = when (statsRange) {
         7 -> "7 天下载趋势"
@@ -2406,10 +2443,28 @@ private fun openDownloadedFile(context: Context, task: DownloadTask) {
             "${context.packageName}.fileprovider",
             file!!
         )
-        val extension = task.title.substringAfterLast('.', file?.extension.orEmpty()).lowercase()
-        val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "*/*"
+        // 扩展名优先取真实文件：标题可能带版本号里的点（如 xxx.v1.2），
+        // 按标题猜会把 apk 猜成别的类型，系统就不走安装器。
+        val extension = file?.extension?.lowercase()?.ifBlank { null }
+            ?: task.title.substringAfterLast('.', "").lowercase()
+        if (extension == "apk" && !context.packageManager.canRequestPackageInstalls()) {
+            // 没开“安装未知应用”时系统安装器直接退出、没有任何提示，
+            // 看着就像点了没反应；先把用户送到开关页，开完回来再点一次即可。
+            Toast.makeText(context, "请先允许 MDM 安装未知应用，再回来点打开", Toast.LENGTH_LONG).show()
+            context.startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${context.packageName}")
+                )
+            )
+            return
+        }
+        val mimeType = if (extension == "apk") "application/vnd.android.package-archive"
+        else MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "*/*"
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mimeType)
+            // ClipData 一并带上：个别 ROM 的安装器只认 ClipData 里的读授权。
+            clipData = ClipData.newUri(context.contentResolver, task.title, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(intent)
@@ -2577,9 +2632,10 @@ private fun findPlayableFile(root: File): File? {
 private fun AddLinkDialog(
     youtubeEnabled: Boolean,
     onDismiss: () -> Unit,
-    onPickTorrentFile: () -> Unit,
-    onConfirm: (String, String?, Int?, Int?) -> Unit
+    onPickTorrentFile: (Boolean) -> Unit,
+    onConfirm: (String, String?, Int?, Int?, Boolean) -> Unit
 ) {
+    var planned by remember { mutableStateOf(false) }
     var text by remember { mutableStateOf("") }
     var fileName by remember { mutableStateOf("") }
     var selectedHeight by remember { mutableStateOf<Int?>(null) }
@@ -2638,7 +2694,7 @@ private fun AddLinkDialog(
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 OutlinedButton(
-                    onClick = onPickTorrentFile,
+                    onClick = { onPickTorrentFile(planned) },
                     modifier = Modifier.fillMaxWidth()
                 ) { Text("选择 .torrent 文件") }
                 Text(
@@ -2693,6 +2749,17 @@ private fun AddLinkDialog(
                     )
                 }
                 Spacer(modifier = Modifier.height(4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = planned, onCheckedChange = { planned = it })
+                    Column {
+                        Text("加入计划队列", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "先排队不立即下载，到“队列”页点开始队列后按并行数依次下载",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
                 if (youtubeEnabled) {
                     Text(
                         "只选音频、不选视频清晰度时仅下载音频并转成 .m4a；未完成其他选项时会先解析。同名文件不会覆盖已有文件。",
@@ -2709,9 +2776,10 @@ private fun AddLinkDialog(
                     text,
                     fileName.ifBlank { null },
                     selectedHeight,
-                    selectedAudio
+                    selectedAudio,
+                    planned
                 )
-            }) { Text("开始下载") }
+            }) { Text(if (planned) "加入队列" else "开始下载") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消") }

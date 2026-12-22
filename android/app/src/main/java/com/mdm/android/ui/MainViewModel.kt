@@ -9,6 +9,7 @@ import android.provider.OpenableColumns
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
@@ -22,6 +23,7 @@ import com.mdm.android.service.YoutubeMediaResolver
 import com.mdm.android.service.YoutubeResolveResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -54,7 +56,8 @@ sealed class MagnetPickerUiState {
     data class Ready(
         val source: String,
         val metadata: MagnetMetadata,
-        val isTorrentFile: Boolean = false
+        val isTorrentFile: Boolean = false,
+        val planned: Boolean = false
     ) : MagnetPickerUiState()
 }
 
@@ -63,6 +66,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val prefs =
         application.getSharedPreferences("mdm_settings", Context.MODE_PRIVATE)
+
+    /**
+     * 下载速度趋势采样（最近 60 个点，每 2 秒一个，约 2 分钟）。
+     * 放 ViewModel 常驻采样：以前在统计页 Composable 的 remember 里，
+     * 切换标签页页面销毁，记录就没了。页面只读这份列表。
+     */
+    val speedSamples = mutableStateListOf<Long>()
+
+    init {
+        viewModelScope.launch {
+            while (true) {
+                delay(2000)
+                val total = tasks.value
+                    .filter { it.state == DownloadState.DOWNLOADING }
+                    .sumOf { it.speedBytesPerSec.toLong() }
+                speedSamples.add(total)
+                if (speedSamples.size > 60) speedSamples.removeAt(0)
+            }
+        }
+    }
 
     var themeStyle by mutableStateOf(
         prefs.getString("theme_style", "default")?.takeIf { it == "light" || gradientThemeById(it) != null } ?: "default"
@@ -73,6 +96,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private set
     private var youtubeResolveJob: kotlinx.coroutines.Job? = null
     private var youtubeRequestedName: String? = null
+    // 新建时勾了“加入计划队列”：YouTube 要先解析/选格式，标记先存着，建任务时带上。
+    private var youtubePlanned: Boolean = false
 
     var magnetPickerState by mutableStateOf<MagnetPickerUiState?>(null)
         private set
@@ -83,11 +108,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * 界面上一直转“正在获取文件列表”），直接全下。
      * 文件选择只在 .torrent 文件（本地解析，很快）时保留。
      */
-    fun startMagnetPicker(magnet: String) {
+    fun startMagnetPicker(magnet: String, planned: Boolean = false) {
         magnetPickerJob?.cancel()
         magnetPickerJob = null
         magnetPickerState = null
-        addMagnetDownload(magnet, null)
+        addMagnetDownload(magnet, null, planned)
     }
 
     fun dismissMagnetPicker() {
@@ -97,9 +122,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** 文件选择对话框里点“开始下载”：带选中索引进下载。 */
-    fun confirmMagnetDownload(magnet: String, files: List<UInt>) {
+    fun confirmMagnetDownload(magnet: String, files: List<UInt>, planned: Boolean = false) {
         magnetPickerState = null
-        addMagnetDownload(magnet, files)
+        addMagnetDownload(magnet, files, planned)
     }
 
     /**
@@ -107,7 +132,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * 先把文件拷到应用私有目录（断点续传要按路径重读它，SAF 的 content:// 链接
      * 进程重启后就读不到了），再走文件选择流程。
      */
-    fun addTorrentFile(uri: Uri) {
+    fun addTorrentFile(uri: Uri, planned: Boolean = false) {
         viewModelScope.launch {
             val path = runCatching {
                 withContext(Dispatchers.IO) { copyTorrentFile(uri) }
@@ -116,7 +141,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 batchMessage = "读取 .torrent 文件失败"
                 return@launch
             }
-            startTorrentFilePicker(path)
+            startTorrentFilePicker(path, planned)
         }
     }
 
@@ -147,7 +172,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * 选完文件马上就能弹列表。单文件直接跳过选择全下。
      * 注意：文件解析失败时不回退到“全下”（引擎一样读不出来），直接报错。
      */
-    fun startTorrentFilePicker(path: String) {
+    fun startTorrentFilePicker(path: String, planned: Boolean = false) {
         magnetPickerJob?.cancel()
         magnetPickerState = MagnetPickerUiState.Loading
         magnetPickerJob = viewModelScope.launch {
@@ -158,9 +183,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (metadata.files.size <= 1) {
                     magnetPickerState = null
-                    addTorrentFileDownload(path, null)
+                    addTorrentFileDownload(path, null, planned)
                 } else {
-                    magnetPickerState = MagnetPickerUiState.Ready(path, metadata, isTorrentFile = true)
+                    magnetPickerState = MagnetPickerUiState.Ready(path, metadata, isTorrentFile = true, planned = planned)
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -172,16 +197,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** 文件选择对话框里点“开始下载”：带选中索引进下载。 */
-    fun confirmTorrentDownload(path: String, files: List<UInt>) {
+    fun confirmTorrentDownload(path: String, files: List<UInt>, planned: Boolean = false) {
         magnetPickerState = null
-        addTorrentFileDownload(path, files)
+        addTorrentFileDownload(path, files, planned)
     }
 
-    private fun addTorrentFileDownload(path: String, files: List<UInt>?) {
+    private fun addTorrentFileDownload(path: String, files: List<UInt>?, planned: Boolean = false) {
         val ctx = getApplication<Application>()
         val intent = Intent(ctx, DownloadForegroundService::class.java).apply {
             action = DownloadForegroundService.ACTION_ADD_TORRENT_FILE
             putExtra(DownloadForegroundService.EXTRA_URL, path)
+            putExtra(DownloadForegroundService.EXTRA_PLANNED, planned)
             if (!files.isNullOrEmpty()) {
                 putIntegerArrayListExtra(
                     DownloadForegroundService.EXTRA_TORRENT_FILES,
@@ -192,11 +218,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ContextCompat.startForegroundService(ctx, intent)
     }
 
-    private fun addMagnetDownload(magnet: String, files: List<UInt>?) {
+    private fun addMagnetDownload(magnet: String, files: List<UInt>?, planned: Boolean = false) {
         val ctx = getApplication<Application>()
         val intent = Intent(ctx, DownloadForegroundService::class.java).apply {
             action = DownloadForegroundService.ACTION_ADD_MAGNET
             putExtra(DownloadForegroundService.EXTRA_URL, magnet.trim())
+            putExtra(DownloadForegroundService.EXTRA_PLANNED, planned)
             if (!files.isNullOrEmpty()) {
                 putIntegerArrayListExtra(
                     DownloadForegroundService.EXTRA_MAGNET_FILES,
@@ -246,9 +273,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    private var ytDlpCheckGeneration = 0
+
     fun checkYtDlpUpdates() {
         val ctx = getApplication<Application>()
         checkingYtDlpUpdate = true
+        // 兜底超时：服务侧若被系统停掉等原因没回广播，界面不能永远停在“正在检查”。
+        val generation = ++ytDlpCheckGeneration
+        viewModelScope.launch {
+            delay(120_000L)
+            if (generation == ytDlpCheckGeneration && checkingYtDlpUpdate) {
+                checkingYtDlpUpdate = false
+                ytDlpUpdateStatus = "yt-dlp 更新检查超时（120 秒无结果），请确认网络/代理后重试"
+            }
+        }
         ytDlpUpdateStatus = "正在使用 Stable 检查 yt-dlp 更新…"
         runCatching {
             val intent = Intent(ctx, DownloadForegroundService::class.java).apply {
@@ -392,13 +430,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         audioCeiling: Int? = null,
         pickMagnetFiles: Boolean = true,
         magnetFiles: List<UInt>? = null,
-        referer: String? = null
+        referer: String? = null,
+        planned: Boolean = false
     ) {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) return
         if (trimmed.startsWith("magnet:?")) {
-            if (pickMagnetFiles) startMagnetPicker(trimmed)
-            else addMagnetDownload(trimmed, magnetFiles)
+            if (pickMagnetFiles) startMagnetPicker(trimmed, planned)
+            else addMagnetDownload(trimmed, magnetFiles, planned)
             return
         }
         if (isYouTubePageLink(trimmed)) {
@@ -415,9 +454,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     audioCeiling = audioCeiling,
                     ffmpegEnabled = YoutubeRuntime.ffmpegEnabled
                 )
-                addYoutubeDownloads(listOf(spec))
+                addYoutubeDownloads(listOf(spec), planned)
             } else {
-                resolveYoutubeLink(trimmed, filename, targetHeight, audioCeiling)
+                resolveYoutubeLink(trimmed, filename, targetHeight, audioCeiling, planned)
             }
             return
         }
@@ -430,6 +469,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val intent = Intent(ctx, DownloadForegroundService::class.java).apply {
             this.action = action
             putExtra(DownloadForegroundService.EXTRA_URL, trimmed)
+            putExtra(DownloadForegroundService.EXTRA_PLANNED, planned)
             if (!filename.isNullOrBlank()) {
                 putExtra(DownloadForegroundService.EXTRA_FILENAME, filename.trim())
             }
@@ -458,7 +498,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * 只有一行时行为与 addLink 相同（文件名透传）；多行时文件名忽略，每行按链接取名。
      * YouTube 链接和剧集页地址跳过不加（请逐条添加，剧集页请单独粘贴）。
      */
-    fun addLinks(rawText: String, filename: String? = null, referer: String? = null): AddLinksResult {
+    fun addLinks(
+        rawText: String,
+        filename: String? = null,
+        referer: String? = null,
+        planned: Boolean = false
+    ): AddLinksResult {
         val lines = rawText.lines().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (lines.isEmpty()) return AddLinksResult(0, 0, 0)
         var added = 0
@@ -473,7 +518,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     // 单条磁力走选择框时任务还没建（等用户勾选才建），不计入 added，
                     // 否则“已添加 1 个任务”的提示会在用户取消选择后撒谎。
                     val isSingleMagnetPicker = lines.size == 1 && line.startsWith("magnet:?")
-                    addLink(line, filename = if (lines.size == 1) filename else null, pickMagnetFiles = lines.size == 1, referer = if (lines.size == 1) referer else null)
+                    addLink(line, filename = if (lines.size == 1) filename else null, pickMagnetFiles = lines.size == 1, referer = if (lines.size == 1) referer else null, planned = planned)
                     if (!isSingleMagnetPicker) added++
                 }
             }
@@ -482,7 +527,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** ppnix 剧集页：抓页面，读剧集编号，拼出各集地址后批量添加。 */
-    fun resolveSeriesPage(url: String) {
+    fun resolveSeriesPage(url: String, planned: Boolean = false) {
         val pageUrl = url.trim()
         viewModelScope.launch {
             val episodes = runCatching {
@@ -499,7 +544,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     batchMessage = "这个页面里没有找到剧集，请确认链接"
                 }
                 else -> {
-                    val result = addLinks(episodes.getOrNull()!!.joinToString("\n"))
+                    val result = addLinks(episodes.getOrNull()!!.joinToString("\n"), planned = planned)
                     batchMessage = "已添加 ${result.added} 集"
                 }
             }
@@ -541,13 +586,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         url: String,
         filename: String? = null,
         targetHeight: Int? = null,
-        audioCeiling: Int? = null
+        audioCeiling: Int? = null,
+        planned: Boolean = false
     ) {
         if (!YoutubeRuntime.youtubeEnabled) {
             youtubeResolveState = YoutubeResolveUiState.Failed("此版本不支持该链接类型。")
             return
         }
         youtubeResolveJob?.cancel()
+        youtubePlanned = planned
         youtubeRequestedName = filename?.trim()?.takeIf { it.isNotBlank() }
         youtubeResolveState = YoutubeResolveUiState.Loading
         youtubeResolveJob = viewModelScope.launch {
@@ -568,11 +615,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         youtubeResolveJob?.cancel()
         youtubeResolveJob = null
         youtubeRequestedName = null
+        youtubePlanned = false
         youtubeResolveState = YoutubeResolveUiState.Idle
     }
 
-    fun addYoutubeDownloads(specs: List<YoutubeDownloadSpec>) {
+    fun addYoutubeDownloads(specs: List<YoutubeDownloadSpec>, planned: Boolean? = null) {
         if (specs.isEmpty()) return
+        val effectivePlanned = planned ?: youtubePlanned
         val ctx = getApplication<Application>()
         val names = ArrayList(specs.mapIndexed { index, spec ->
             if (specs.size == 1 && index == 0) youtubeRequestedName ?: spec.title else spec.title
@@ -584,6 +633,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             putStringArrayListExtra(DownloadForegroundService.EXTRA_YOUTUBE_FORMATS, ArrayList(specs.map { it.formatSelector }))
             putStringArrayListExtra(DownloadForegroundService.EXTRA_YOUTUBE_SUBTITLES, ArrayList(specs.map { it.subtitleLanguage.orEmpty() }))
             putStringArrayListExtra(DownloadForegroundService.EXTRA_YOUTUBE_AUDIO_ONLY, ArrayList(specs.map { it.audioOnly.toString() }))
+            putExtra(DownloadForegroundService.EXTRA_PLANNED, effectivePlanned)
         }
         ContextCompat.startForegroundService(ctx, intent)
         dismissYoutubePicker()
@@ -630,7 +680,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** 队列页“开始队列”：放行全部计划任务，之后按并发上限依次启动。 */
+    fun startPlannedQueue() {
+        val ctx = getApplication<Application>()
+        val intent = Intent(ctx, DownloadForegroundService::class.java).apply {
+            action = DownloadForegroundService.ACTION_START_PLANNED_QUEUE
+        }
+        ContextCompat.startForegroundService(ctx, intent)
+    }
+
     fun resume(id: String) {
+        // 排队中的任务点“继续” = 只放行这一个计划任务（普通排队任务放行也无害，
+        // 它本来就在等并发位）。引擎 resumeTask 对 Queued 是报错的，不能走那条。
+        if (tasks.value.firstOrNull { it.id == id }?.state == DownloadState.QUEUED) {
+            val ctx = getApplication<Application>()
+            val intent = Intent(ctx, DownloadForegroundService::class.java).apply {
+                action = DownloadForegroundService.ACTION_START_PLANNED_TASK
+                putExtra(DownloadForegroundService.EXTRA_TASK_ID, id)
+            }
+            ContextCompat.startForegroundService(ctx, intent)
+            return
+        }
         if (tasks.value.firstOrNull { it.id == id }?.kind == DownloadKind.YOUTUBE) {
             sendYoutubeTaskAction(DownloadForegroundService.ACTION_RESUME_YOUTUBE, id)
         } else {
@@ -669,8 +739,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // 删除失败要告诉用户，不再悄悄没反应（磁力任务正在下载时删，引擎里会话移除会失败）。
                 val result = runCatching { EngineRegistry.engine?.removeTask(id, deleteFiles) }
                 result.onFailure { error ->
-                    withContext(Dispatchers.Main) {
-                        batchMessage = "删除失败：${error.message?.take(80)?.ifBlank { null } ?: "请重试"}"
+                    if (error.message?.contains("not found", ignoreCase = true) == true) {
+                        // 引擎里已经没有这个任务，界面上的是旧快照复活的幽灵记录：
+                        // 走外部任务移除路径清掉注册表并落盘，不再报删除失败。
+                        val ctx = getApplication<Application>()
+                        val intent = Intent(ctx, DownloadForegroundService::class.java).apply {
+                            action = DownloadForegroundService.ACTION_REMOVE_EXTERNAL_TASK
+                            putExtra(DownloadForegroundService.EXTRA_TASK_ID, id)
+                        }
+                        ContextCompat.startForegroundService(ctx, intent)
+                    } else {
+                        withContext(Dispatchers.Main) {
+                            batchMessage = "删除失败：${error.message?.take(80)?.ifBlank { null } ?: "请重试"}"
+                        }
                     }
                 }
                 // 只有引擎删成功了，才清掉前面拷到应用私有目录的那份种子文件副本

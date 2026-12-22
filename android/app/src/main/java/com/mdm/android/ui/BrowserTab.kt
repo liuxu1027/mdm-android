@@ -43,12 +43,14 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -64,6 +66,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -322,6 +325,110 @@ private fun isMediaUrl(url: String): Boolean {
 
 /** 展示用分类（item 35）：m3u8 是播放列表，.ts 是分片，其余是完整文件/磁力。 */
 private fun isPlaylistUrl(url: String): Boolean = ".m3u8" in url.lowercase()
+
+/**
+ * HLS 去重归一化（2026-12-22）：同一视频的总清单和分清单算同一个任务。
+ * 例：…/31506_c8045671/index.m3u8（总清单）与
+ *     …/31506_c8045671/3000k/hls/mixed.m3u8（3000k 分清单）
+ * 归一化键都取视频目录 …/31506_c8045671，比较时键相同即重复。
+ *
+ * 规则（只对 http/https 的 .m3u8，其余链接返回 null、只走原样字符串去重）：
+ *  - 文件名是通用清单名（index/playlist/master/mixed/chunklist/media/video/
+ *    stream/hls/main/default，可带 -_ 后缀如 index_720、chunklist_w123）或
+ *    清晰度/码率名（1080P.m3u8、3000k.m3u8）时，键 = 所在目录，再把目录尾部
+ *    的分清单段逐段剥掉：hls、mixed、清晰度（720p/4k/hd…）、码率（3000k、
+ *    1500kbps…）、分辨率（1280x720），含 hls-720p 这类组合段；
+ *  - 文件名有实际意义（如剧名/集数 12.m3u8）时不剥目录，键 = 目录+文件名，
+ *    免得同目录不同集被误判；例外：文件名正好等于剥完后目录的最后一段
+ *    （…/31506/3000k/hls/31506.m3u8），按视频目录归一；
+ *  - 剥完目录为空（站点根目录下的清单）返回 null，不归一，免得不同视频
+ *    在根目录撞键；纯数字目录段不剥（可能是集数，如 …/show/12/index.m3u8）；
+ *  - 协议 http/https 视为相同，host 转小写，默认端口去掉；查询串只去掉
+ *    签名类易变参数（token/sign/expires/auth_key…），其余参数保留并排序，
+ *    免得靠 ?id= 区分集数的链接被误判，刷新换签名又能认出是同一条。
+ *
+ * 代价：不同清晰度的分清单（720k 与 3000k）键也相同，想换清晰度重下要先
+ * 删旧任务；目录本身是剧集目录、集数只藏在分清单内部时也会误判重复。
+ */
+private val HLS_GENERIC_STEM = Regex(
+    "^(index|playlist|master|mixed|chunklist|media|video|stream|hls|main|default)([-_].*)?$",
+    RegexOption.IGNORE_CASE
+)
+private val HLS_QUALITY_SEGMENT = Regex(
+    "^(\\d{3,4}p|4k|8k|2k|hd|sd|fhd|uhd|qhd)$", RegexOption.IGNORE_CASE
+)
+private val HLS_BITRATE_SEGMENT = Regex(
+    "^(\\d{3,5}k|\\d+(\\.\\d+)?(kbps|mbps)|\\d{3,4}x\\d{3,4})$", RegexOption.IGNORE_CASE
+)
+private val HLS_VOLATILE_QUERY_KEYS = setOf(
+    "token", "access_token", "sign", "signature", "expires", "expire", "expiry",
+    "auth_key", "authkey", "policy", "hdnea", "hdnts", "timestamp", "ts", "nonce"
+)
+
+/** 目录尾段是不是分清单段（hls/mixed/清晰度/码率/分辨率，含 hls-720p 组合）。 */
+private fun isHlsVariantSegment(segment: String): Boolean {
+    var s = segment.lowercase()
+    if (s == "hls" || s == "mixed") return true
+    if (s.startsWith("hls-") || s.startsWith("hls_")) s = s.substring(4)
+    if (s.endsWith("-hls") || s.endsWith("_hls")) s = s.dropLast(4)
+    return HLS_QUALITY_SEGMENT.matches(s) || HLS_BITRATE_SEGMENT.matches(s)
+}
+
+/** m3u8 链接的归一化去重键；不适用归一的链接返回 null。 */
+private fun hlsDedupeKey(url: String): String? {
+    val uri = runCatching { Uri.parse(url.trim()) }.getOrNull() ?: return null
+    val scheme = uri.scheme?.lowercase()
+    if (scheme != "http" && scheme != "https") return null
+    val host = uri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+    val segments = runCatching { uri.pathSegments }.getOrNull()
+        ?.filter { it.isNotEmpty() } ?: return null
+    val fileName = segments.lastOrNull() ?: return null
+    if (!fileName.endsWith(".m3u8", ignoreCase = true)) return null
+    val stem = fileName.dropLast(".m3u8".length)
+    val dir = segments.dropLast(1).toMutableList()
+    val genericStem = HLS_GENERIC_STEM.matches(stem) ||
+        HLS_QUALITY_SEGMENT.matches(stem) || HLS_BITRATE_SEGMENT.matches(stem)
+    val identity: String = if (genericStem) {
+        while (dir.size > 1 && isHlsVariantSegment(dir.last())) dir.removeAt(dir.lastIndex)
+        // 剥完只剩一段且它本身是分清单段（如 /3000k/mixed.m3u8）：没有视频
+        // 身份段，不归一。
+        if (dir.isEmpty() || (dir.size == 1 && isHlsVariantSegment(dir[0]))) return null
+        dir.joinToString("/")
+    } else {
+        val stripped = dir.toMutableList()
+        while (stripped.size > 1 && isHlsVariantSegment(stripped.last())) {
+            stripped.removeAt(stripped.lastIndex)
+        }
+        if (stripped.isNotEmpty() && stripped.last() == stem &&
+            !(stripped.size == 1 && isHlsVariantSegment(stripped[0]))
+        ) {
+            stripped.joinToString("/")
+        } else {
+            (dir + fileName).joinToString("/")
+        }
+    }
+    val port = uri.port.takeIf { it > 0 && it != 80 && it != 443 }
+    val authority = if (port == null) host else "$host:$port"
+    val query = uri.query?.split('&')
+        ?.filter { it.isNotBlank() }
+        ?.filter { it.substringBefore('=').lowercase() !in HLS_VOLATILE_QUERY_KEYS }
+        ?.sorted()
+        ?.joinToString("&") ?: ""
+    return if (query.isEmpty()) "$authority/$identity" else "$authority/$identity?$query"
+}
+
+/** 与已有任务是否重复：原样相同，或 m3u8 归一化键相同（总清单 vs 分清单）。 */
+private fun isDuplicateTaskUrl(url: String, existingTaskUrls: Set<String>): Boolean {
+    if (url in existingTaskUrls) return true
+    val key = hlsDedupeKey(url) ?: return false
+    return existingTaskUrls.any { hlsDedupeKey(it) == key }
+}
+
+/** 两条链接是不是同一视频的总/分清单（归一化键相同且非空）。 */
+private fun isSameHlsVideo(urlA: String, urlB: String): Boolean {
+    val keyA = hlsDedupeKey(urlA) ?: return false
+    return keyA == hlsDedupeKey(urlB)
+}
 
 private fun isSegmentUrl(url: String): Boolean {
     val lower = url.lowercase()
@@ -638,6 +745,45 @@ private fun hostOf(url: String): String? = try {
     Uri.parse(url).host?.lowercase()
 } catch (_: Exception) {
     null
+}
+
+/** 近似注册域（最后两段，co.uk 这类取三段）：弹窗同站判断用，不追求 PSL 精确。 */
+private fun registrableDomain(host: String): String {
+    val parts = host.lowercase().split('.').filter { it.isNotEmpty() }
+    if (parts.size <= 2) return parts.joinToString(".")
+    val secondLevel = setOf("co", "com", "net", "org", "ac", "gov", "edu")
+    val take = if (parts[parts.size - 2] in secondLevel && parts.last().length == 2) 3 else 2
+    return parts.takeLast(take).joinToString(".")
+}
+
+private fun sameSite(hostA: String?, hostB: String?): Boolean =
+    hostA != null && hostB != null && registrableDomain(hostA) == registrableDomain(hostB)
+
+/** 登录/支付类弹窗放行：OAuth、扫码登录、验证码、收银台常跨域开窗，拦了就登不进去。 */
+private fun isLoginLikeUrl(url: String): Boolean {
+    val lower = url.lowercase()
+    return listOf(
+        "accounts.", "oauth", "openid", "/login", "login.", "/auth", "auth.",
+        "/sso", "sso.", "passport", "captcha", "/verify", "verify.",
+        "/pay", "pay.", "checkout", "alipay", "wechat", "wxpay", "qrconnect"
+    ).any { it in lower }
+}
+
+/** 弹窗目标是下载文件：不打开页面，直接进下载流程（网盘真下载常是新窗口直链）。 */
+private fun isDownloadLikeUrl(url: String): Boolean {
+    if (isMediaUrl(url) || isSubtitleUrl(url)) return true
+    val ext = url.lowercase().substringBefore('?').substringBefore('#')
+        .substringAfterLast('.', "")
+    if (ext in setOf(
+            "apk", "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso", "img",
+            "exe", "msi", "dmg", "pkg", "deb", "rpm", "torrent", "pdf", "epub",
+            "mobi", "azw3", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "bin"
+        )
+    ) return true
+    // 网盘/CDN 真下载常是无扩展名直链，路径带 download/file 字样。
+    val path = url.lowercase().substringBefore('?').substringBefore('#')
+    return "/download" in path || "download." in path || "/down/" in path ||
+        "/file/" in path || path.endsWith("/file")
 }
 
 /** 下载信息存取：PREF_FILTER_META，一个 JSON 对象，id -> {"c": 规则数, "s": 大小, "u": 更新时间}。 */
@@ -1077,11 +1223,22 @@ private val CLICK_GUARD_JS = """
       return false;
     }
 
+    function hasVisibleContent(el) {
+      try {
+        if ((el.innerText || '').trim().length > 0) return true;
+        return !!el.querySelector('img,video,audio,canvas,svg,input,select,textarea,button,iframe');
+      } catch (e) { return true; }
+    }
+
     function suspiciousOverlay(el) {
       try {
         if (!el || el === document.body || el === document.documentElement) return false;
         if (el.hasAttribute('data-mdm-allow-click')) return false;
-        if (isActionable(el)) return false;
+        var ownTag = (el.tagName || '').toLowerCase();
+        // 表单/媒体/播放器本体永不处理；普通 a/div 不再因“可点”免检——
+        // 网盘点击层正是全屏透明 <a target=_blank>，以前被 isActionable 放过。
+        if (/^(input|select|textarea|video|audio|iframe|object|embed|form)$/.test(ownTag)) return false;
+        if (isActionable(el) && hasVisibleContent(el)) return false;
 
         var s = window.getComputedStyle(el);
         if (!s || (s.position !== 'fixed' && s.position !== 'absolute')) return false;
@@ -1094,7 +1251,17 @@ private val CLICK_GUARD_JS = """
 
         var ratio = (Math.max(0, r.width) * Math.max(0, r.height)) / (vw * vh);
         var opacity = parseFloat(s.opacity || '1');
-        var transparent = opacity <= 0.10;
+        var bg = (s.backgroundColor || '').replace(/\s+/g, '');
+        var bgTransparent = bg === 'transparent' || /,0\)$/.test(bg);
+        // opacity:1 但背景全透明、无可见内容的跨域链接层同样是点击劫持；
+        // 同域透明层可能是播放器点按区，不动。
+        var crossOriginLink = false;
+        try {
+          crossOriginLink = ownTag === 'a' && !!el.hostname &&
+            el.hostname !== location.hostname;
+        } catch (e) {}
+        var transparent = opacity <= 0.10 ||
+          (bgTransparent && !hasVisibleContent(el) && crossOriginLink);
         var coversScreen = ratio >= 0.32 &&
           r.width >= vw * 0.55 && r.height >= vh * 0.35;
         var suspiciousZ = false;
@@ -1135,14 +1302,65 @@ private val CLICK_GUARD_JS = """
     window.addEventListener('resize', scheduleScan, true);
     window.addEventListener('scroll', scheduleScan, true);
 
+    // 点击穿透：透明层盖住真按钮时，摘掉层并在抬手时把 click 补发给下面的
+    // 可点元素，一次点中下载，不用先跳一次广告再回来点。只盖住按钮的小层
+    // （面积够不上 suspiciousOverlay）也靠 elementsFromPoint 栈识别：
+    // 栈顶是无可见内容、背景透明的 fixed/absolute 元素，下面有可点元素。
+    var pendingThrough = null;
+    var suppressClickUntil = 0;
+
+    function layerOverActionable(x, y) {
+      try {
+        var stack = document.elementsFromPoint(x, y) || [];
+        var layers = [];
+        for (var i = 0; i < stack.length; i++) {
+          var el = stack[i];
+          if (el === document.body || el === document.documentElement) break;
+          if (suspiciousOverlay(el)) { layers.push(el); continue; }
+          var tag = (el.tagName || '').toLowerCase();
+          if (/^(input|select|textarea|video|audio|iframe|object|embed|form)$/.test(tag)) break;
+          if (isActionable(el) && hasVisibleContent(el)) {
+            return layers.length ? { layers: layers, target: el } : null;
+          }
+          var st = window.getComputedStyle(el);
+          var bg2 = (st.backgroundColor || '').replace(/\s+/g, '');
+          var clear = parseFloat(st.opacity || '1') <= 0.10 ||
+            ((bg2 === 'transparent' || /,0\)$/.test(bg2)) && !hasVisibleContent(el));
+          if ((st.position === 'fixed' || st.position === 'absolute') && clear &&
+              !el.hasAttribute('data-mdm-allow-click')) {
+            layers.push(el);
+            continue;
+          }
+          break;
+        }
+      } catch (e) {}
+      return null;
+    }
+
     document.addEventListener('pointerdown', function (ev) {
       try {
         var target = ev.target;
         lastGestureWasAction = isActionable(target);
         if (lastGestureWasAction) lastSafeGesture = Date.now();
         else lastSafeGesture = 0;
+        pendingThrough = null;
 
-        // 命中可疑透明覆盖层时，直接穿透该层。
+        var hit = layerOverActionable(ev.clientX, ev.clientY);
+        if (hit) {
+          hit.layers.forEach(function (el) {
+            try {
+              el.style.setProperty('pointer-events', 'none', 'important');
+              el.setAttribute('data-mdm-click-guard', '1');
+            } catch (e) {}
+          });
+          pendingThrough = { target: hit.target, x: ev.clientX, y: ev.clientY, t: Date.now() };
+          lastGestureWasAction = true;
+          lastSafeGesture = Date.now();
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+          return;
+        }
+        // 命中可疑透明覆盖层（下面没有可点元素）时，直接穿透该层。
         for (var n = target, depth = 0; n && depth < 5; n = n.parentElement, depth++) {
           if (suspiciousOverlay(n)) {
             neutralize(n);
@@ -1154,8 +1372,32 @@ private val CLICK_GUARD_JS = """
       } catch (e) {}
     }, true);
 
+    document.addEventListener('pointerup', function (ev) {
+      try {
+        if (!pendingThrough) return;
+        var p = pendingThrough;
+        pendingThrough = null;
+        var moved = Math.abs(ev.clientX - p.x) + Math.abs(ev.clientY - p.y);
+        if (moved > 24 || Date.now() - p.t > 900) return;
+        suppressClickUntil = Date.now() + 600;
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        var clickable = p.target.closest ?
+          (p.target.closest('a,button,[role="button"],[role="link"],[onclick]') || p.target) :
+          p.target;
+        clickable.click();
+      } catch (e) {}
+    }, true);
+
     document.addEventListener('click', function (ev) {
       try {
+        // 穿透补发的 click 之后，浏览器可能再生成一个真实 click，吞掉防重复触发。
+        if (Date.now() < suppressClickUntil && !ev.isTrusted) return;
+        if (Date.now() < suppressClickUntil && ev.isTrusted) {
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+          return;
+        }
         if (isActionable(ev.target)) {
           lastGestureWasAction = true;
           lastSafeGesture = Date.now();
@@ -1179,13 +1421,45 @@ private val CLICK_GUARD_JS = """
     // 真实链接/按钮触发的打开仍放行；空白区域触发的弹窗予以阻止。
     try {
       var originalOpen = window.open;
+      function fakeWindow() {
+        // 返回假窗口而不是 null：脚本以为弹窗成功，就不会走
+        // “弹窗被拦就把当前页跳去广告”的兜底分支。
+        var fake = {
+          closed: false, opener: null,
+          focus: function () {}, blur: function () {},
+          close: function () { fake.closed = true; },
+          postMessage: function () {},
+          document: { write: function () {}, writeln: function () {}, close: function () {} }
+        };
+        fake.location = { href: '', assign: function () {}, replace: function () {} };
+        fake.window = fake;
+        return fake;
+      }
+      function openAllowed(url) {
+        try {
+          if (!url || url === 'about:blank') return false;
+          var u = new URL(url, location.href);
+          if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+          if (u.hostname === location.hostname) return true;
+          var lower = u.href.toLowerCase();
+          if (/(accounts\.|oauth|openid|\/login|login\.|\/auth|auth\.|\/sso|sso\.|passport|captcha|\/verify|verify\.|\/pay|pay\.|checkout|alipay|wechat|wxpay|qrconnect)/.test(lower)) return true;
+          if (/\.(apk|zip|rar|7z|tar|gz|iso|exe|msi|dmg|torrent|pdf|epub|mp4|mkv|webm|mov|mp3|m4a|flac)(\?|#|$)/.test(lower)) return true;
+          if (/(\/download|download\.|\/down\/|\/file\/|\/file$)/.test(lower.split('?')[0])) return true;
+          return false;
+        } catch (e) { return false; }
+      }
       window.open = function (url, name, features) {
         try {
           var elapsed = Date.now() - lastSafeGesture;
           if (!lastGestureWasAction || elapsed > 900) {
-            return null;
+            return fakeWindow();
           }
-        } catch (e) { return null; }
+          // 点真按钮时广告脚本顺手 window.open 跨域广告页：以前因手势
+          // 合法被放行，正是网盘头几次点击跳广告的主因。跨域且非
+          // 登录/下载的弹窗一律挡下；同域、登录、下载直链放行，
+          // 原生 onCreateWindow 再兜底判一次。
+          if (!openAllowed(url)) return fakeWindow();
+        } catch (e) { return fakeWindow(); }
         return originalOpen.apply(window, arguments);
       };
     } catch (e) {}
@@ -1289,10 +1563,22 @@ private val CLICK_GUARD_JS = """
             bgImage.indexOf('url(data:') >= 0;
           dataUriBanner = dataUriBanner && r.width >= vw * 0.9 &&
             r.height >= 48 && r.height <= Math.min(340, vh * 0.42);
+          // 内容守卫：含可见文字或媒体子元素的是页面内容，不是横幅。
+          // YouTube 等现代站点整页是自定义元素（ytm-*），全宽视频卡片和
+          // 顶栏的尺寸正好落进 customBanner/fixedBanner 的范围，没这道
+          // 守卫会被 MutationObserver 持续隐藏，页面看起来像加载不了——
+          // 这正是“去广告总开关开着、各条目全关 YouTube 仍打不开”的原因：
+          // 本脚本只受总开关控制，没有单独条目开关。广告联盟横幅是背景图，
+          // 无文字、无媒体子元素，不受守卫影响。明确广告命名的仍照藏。
+          var hasContent = false;
+          try {
+            hasContent = (el.innerText || '').trim().length > 0 ||
+              !!el.querySelector('img,video,audio,canvas,svg,iframe,input,select,textarea,button');
+          } catch (e) { hasContent = true; }
           if (!(adNamed && (wideCreative || iframeBanner || fixedEdge) ||
-                wideImgEdge || iframeBanner && inEdgeBand ||
+                !hasContent && (wideImgEdge || iframeBanner && inEdgeBand ||
                 externalLinked || externalBackground || fixedBanner ||
-                customBanner || dataUriBanner)) return;
+                customBanner || dataUriBanner))) return;
 
           // 向上寻找真正承载横幅的链接/包装层，避免只隐藏图片后留下空白点击区域。
           var victim = el;
@@ -1300,7 +1586,8 @@ private val CLICK_GUARD_JS = """
             if (p === document.body || p === document.documentElement) break;
             var pr = p.getBoundingClientRect();
             if (pr.width >= vw * 0.62 && pr.height >= 40 &&
-                pr.height <= Math.min(420, vh * 0.5) && pr.width / Math.max(1, pr.height) >= 1.8) {
+                pr.height <= Math.min(420, vh * 0.5) && pr.width / Math.max(1, pr.height) >= 1.8 &&
+                (p.innerText || '').trim().length === 0) {
               victim = p;
             } else if (victim !== el) {
               break;
@@ -1587,7 +1874,7 @@ private class MdmJsBridge(private val onMediaUrl: (String) -> Unit) {
 private fun FoundLinkRow(
     item: FoundLink,
     displayKind: String,
-    onPick: (String) -> Unit
+    onPick: (String) -> Boolean
 ) {
     val context = LocalContext.current
     Row(
@@ -1602,8 +1889,10 @@ private fun FoundLinkRow(
         )
         TextButton(
             onClick = {
-                onPick(item.url)
-                Toast.makeText(context, "已添加下载", Toast.LENGTH_SHORT).show()
+                // 重复任务时 onPick 自己弹“任务已存在”，这里不再报“已添加下载”。
+                if (onPick(item.url)) {
+                    Toast.makeText(context, "已添加下载", Toast.LENGTH_SHORT).show()
+                }
             },
             modifier = Modifier.weight(1f)
         ) {
@@ -1630,8 +1919,41 @@ private class BrowserTabState(val id: Int) {
     var overlayInjected = false
     val foundUrls = mutableStateListOf<FoundLink>()
     val foundSet = mutableSetOf<String>()
+    /** 已加入下载的链接：从弹窗列表移除，但留在 foundSet 里防本页重复嗅探立刻加回；
+     *  页面刷新/跳转时随旧页链接一起清掉（见 resetFoundForNewPage），当前页重新
+     *  嗅探到同一链接会再次出现在弹窗里，再点时靠任务列表去重提醒“任务已存在”。 */
+    val submittedUrls = mutableSetOf<String>()
+    /** 页面世代：本标签每次刷新/跳转到新页 +1。嗅探是异步的（shouldInterceptRequest
+     *  在后台线程、JS 桥在 JS 线程，结果都 post 回主线程），旧页排队中的结果可能在
+     *  清理之后才落地把旧链接加回来；捕获世代、落地时对不上就丢弃。后台线程要读，
+     *  故 @Volatile。只动本标签自己的列表，别的标签页嗅到的不受影响。 */
+    @Volatile var pageGeneration = 0
 
-    fun addFound(url: String, kind: String, isBlocked: (String) -> Boolean) {
+    /** 刷新/跳转到新页：只保留当前页嗅到的链接，之前页面的全部排除。
+     *  foundUrls/foundSet/submittedUrls 一起清——当前页链接重新嗅探即可再出现，
+     *  已加入下载的再点由 submitDownload 对照任务列表弹“任务已存在”。 */
+    fun resetFoundForNewPage() {
+        pageGeneration++
+        foundUrls.clear()
+        foundSet.clear()
+        submittedUrls.clear()
+    }
+
+    fun removeFound(url: String) {
+        foundUrls.removeAll { it.url == url }
+    }
+
+    /** 移除该链接及同一视频的总/分清单等价链接，并记入 submittedUrls 防本页立刻加回。 */
+    fun removeFoundAndEquivalents(url: String) {
+        val removed = foundUrls.filter { it.url == url || isSameHlsVideo(it.url, url) }
+        removed.forEach { submittedUrls.add(it.url) }
+        foundUrls.removeAll(removed)
+        submittedUrls.add(url)
+    }
+
+    fun addFound(url: String, kind: String, generation: Int? = null, isBlocked: (String) -> Boolean) {
+        // 旧页的异步嗅探结果迟到：页面已经换了，丢弃，别把旧链接加回当前页列表。
+        if (generation != null && generation != pageGeneration) return
         if (url.isBlank()) return
         // blob:/data: 不是真实网络地址（hls.js 的 MSE 播放地址只在页面内有效），下不了，不进列表。
         val lower = url.lowercase()
@@ -1662,10 +1984,17 @@ fun BrowserTab(
     lastUrl: String,
     onUrlChange: (String) -> Unit,
     onSubmitLink: (String, String?) -> Unit,
+    // 现有下载任务的链接集合：嗅探弹窗点链接时去重，相同链接或同一视频的总/分清单
+    // 弹“任务已存在”不重复添加（归一化规则见 hlsDedupeKey）。
+    existingTaskUrls: Set<String> = emptySet(),
     // 切标签修法（item 43）：MainScreen 让浏览器常驻组合、切走只隐藏不 dispose；
     // visible=false 时后退键不归浏览器、WebView 不挂接（首次打开前不预加载）。
-    visible: Boolean = true
+    visible: Boolean = true,
+    // lite 版没有 yt-dlp：YouTube 视频页不显示下载按钮（点了也解析不了）。
+    youtubeEnabled: Boolean = false
 ) {
+    // DownloadListener 是建 WebView 时绑的旧闭包，去重集合要用 rememberUpdatedState 读最新值。
+    val existingTaskUrlsState = rememberUpdatedState(existingTaskUrls)
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("mdm_settings", Context.MODE_PRIVATE) }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
@@ -1747,8 +2076,32 @@ fun BrowserTab(
      * 注意：必须放在 createTabWebView 之前——Kotlin 局部函数只能在声明之后调用，
      * 之前放在它后面，下载监听里的调用（1004 行）编译不过（#152 失败原因）。
      */
-    fun submitDownload(url: String, cdName: String? = null) {
-        val tab = tabs.getOrNull(activeTabIndex) ?: tabs.firstOrNull() ?: return
+    fun submitDownload(url: String, cdName: String? = null): Boolean {
+        val tab = tabs.getOrNull(activeTabIndex) ?: tabs.firstOrNull() ?: return false
+        // 与已存在任务重复（同链接，或同一视频的总清单 vs 分清单，见 hlsDedupeKey）：
+        // 提醒，不重复添加，并把等价链接一并从弹窗列表去掉；记入 submittedUrls，
+        // 下次刷新仍可重新嗅探、再提醒。
+        if (isDuplicateTaskUrl(url, existingTaskUrlsState.value)) {
+            Toast.makeText(context, "任务已存在", Toast.LENGTH_SHORT).show()
+            tab.removeFoundAndEquivalents(url)
+            return false
+        }
+        // 成对字幕先捕获（下面马上把链接从弹窗列表移除，finish 里再找就找不到了）。
+        val firstSub = if (isVideoUrl(url)) {
+            tab.foundUrls.firstOrNull { isSubtitleUrl(it.url) }
+                ?.takeIf { !it.url.equals(url, ignoreCase = true) }
+        } else null
+        // 同一字幕链接已在下载任务里（先手动点了字幕、刷新后又嗅探到等）：
+        // 不再自动配对，避免随机名一份 + 与视频同名一份重复下载。
+        val pairedSub = firstSub?.takeIf { it.url !in existingTaskUrlsState.value }
+        // 加入下载后从“发现的链接”列表移除，同一视频的总/分清单等价链接一并去掉；
+        // foundSet 里保留，防本页重复嗅探立刻加回。
+        tab.removeFoundAndEquivalents(url)
+        // 已存在的字幕也一并从弹窗去掉，免得留着再点一次弹“任务已存在”。
+        firstSub?.let {
+            tab.removeFound(it.url)
+            tab.submittedUrls.add(it.url)
+        }
         val webView = tab.webView
         val fallbackTitle = tab.title
         var submitted = false
@@ -1760,9 +2113,9 @@ fun BrowserTab(
             // 成对字幕（item 49）：本页还嗅到字幕时，随视频一起下，存同名文件、放同一目录。
             // 只给视频链接配对（字幕自己、分片、安装包等不配对）；同页第一个字幕就当是本视频的，
             // 时间线以同页为准——不同视频的字幕不会出现在同一页上；扩展名跟源文件（.srt 就是 .srt）。
-            if (isVideoUrl(url)) {
-                val sub = tab.foundUrls.firstOrNull { isSubtitleUrl(it.url) }
-                if (sub != null && !sub.url.equals(url, ignoreCase = true)) {
+            if (pairedSub != null) {
+                val sub = pairedSub
+                run {
                     val subExt = sub.url.lowercase().substringBefore('?').substringBefore('#')
                         .substringAfterLast('.', "srt")
                     val base = videoName?.substringBeforeLast('.', "")
@@ -1774,7 +2127,7 @@ fun BrowserTab(
         }
         if (webView == null) {
             finish(null)
-            return
+            return true
         }
         try {
             webView.evaluateJavascript("document.title") { result ->
@@ -1784,6 +2137,7 @@ fun BrowserTab(
         } catch (_: Exception) {
             finish(null)
         }
+        return true
     }
 
     /** 历史记录（item 42）：新记录放最前面，同网址只留最新一条，最多 100 条。 */
@@ -1861,7 +2215,8 @@ fun BrowserTab(
                         return emptyResponse()
                     }
                     if (isMediaUrl(url) || isSubtitleUrl(url)) {
-                        mainHandler.post { tab.addFound(url, "嗅探") { shouldBlockUrl(it) } }
+                        val generation = tab.pageGeneration
+                        mainHandler.post { tab.addFound(url, "嗅探", generation) { shouldBlockUrl(it) } }
                     }
                     return null
                 }
@@ -1871,7 +2226,17 @@ fun BrowserTab(
                     // 注意：这次试注不置位——跨页跳转时它可能丢在旧页面的 JS 上下文里，
                     // 真正起作用的是 onPageFinished 那一次（见下面）。
                     tab.overlayInjected = false
-                    if (prefs.getBoolean(PREF_ADBLOCK, true)) {
+                    // 页面刷新/跳转：只留当前页嗅到的链接，之前页面的全部清掉
+                    // （只清本标签自己的，别的标签页不受影响）。已加入下载的链接也
+                    // 一并放行，当前页重新嗅探到会再出现在弹窗里，再点时由
+                    // submitDownload 对照任务列表弹“任务已存在”。
+                    // 例外：点直链文件（.mp4/.apk 等）触发的下载导航并不离开当前页，
+                    // 不清，免得下个文件就把本页已嗅到的链接弄没了。
+                    if (url == null || (!isMediaUrl(url) && !isSubtitleUrl(url))) {
+                        tab.resetFoundForNewPage()
+                    }
+                    if (prefs.getBoolean(PREF_ADBLOCK, true) &&
+                        !isWhitelisted(url.orEmpty(), prefs)) {
                         view?.evaluateJavascript(CLICK_GUARD_JS, null)
                     }
                     if (prefs.getBoolean(PREF_ADBLOCK, true) && prefs.getBoolean(PREF_OVERLAY_BLOCK, true)) {
@@ -1902,7 +2267,9 @@ fun BrowserTab(
                     // 注入 fetch/XHR 挂钩（对付 blob/MSE 播放页）。
                     view?.evaluateJavascript(HOOK_JS, null)
                     // 点击层防护：补注确保页面加载完成后也生效（脚本自身防重复）。
-                    if (prefs.getBoolean(PREF_ADBLOCK, true)) {
+                    // 白名单站不注：用户加白就是要它原样工作（含跨域弹窗）。
+                    if (prefs.getBoolean(PREF_ADBLOCK, true) &&
+                        !isWhitelisted(url.orEmpty(), prefs)) {
                         view?.evaluateJavascript(CLICK_GUARD_JS, null)
                     }
                     // 遮罩脚本本页还没注过就补注一次（仅主框架回调时置位，避免 iframe 提前置位）。
@@ -1910,6 +2277,29 @@ fun BrowserTab(
                         tab.overlayInjected = true
                         view?.evaluateJavascript(OVERLAY_BLOCK_JS, null)
                     }
+                }
+
+                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                    // SPA 页内跳转（pushState 换集等）不走 onPageStarted，旧页链接
+                    // 同样要排除：同站且网址（去掉 # 锚点）变了就当换了页，清本标签
+                    // 的发现列表并同步地址栏。只变锚点不算换页；跨站的回调多半是
+                    // iframe 自己的历史，不动当前页的列表。整页加载时 onPageStarted
+                    // 已先把 tab.url 更新成新网址，这里比对相同、不会重复清。
+                    if (url.isNullOrBlank() || url == "about:blank" || isReload) return
+                    val old = tab.url
+                    if (old.isBlank()) return
+                    if (hostOf(old) != hostOf(url)) return
+                    if (old.substringBefore('#') == url.substringBefore('#')) {
+                        tab.url = url
+                        tab.urlInput = url
+                        return
+                    }
+                    tab.resetFoundForNewPage()
+                    tab.url = url
+                    tab.urlInput = url
+                    if (tab === tabs.getOrNull(activeTabIndex)) onUrlChange(url)
+                    tab.canGoBack = view?.canGoBack() ?: false
+                    tab.canGoForward = view?.canGoForward() ?: false
                 }
             }
             webChromeClient = object : WebChromeClient() {
@@ -1930,15 +2320,20 @@ fun BrowserTab(
                     isUserGesture: Boolean,
                     resultMsg: android.os.Message?
                 ): Boolean {
-                    // 弹窗放行规则（item 35）：拦截开着时，非手势弹窗一律不放行；
-                    // 用户手势触发的，目标过一遍广告清单，命中的不放行，其余用临时
-                    // WebView 接 transport，拿到 URL 后交给主 WebView 打开（单
-                    // WebView 架构，不新建窗口）；拦截关掉时不做检查。
+                    // 弹窗放行规则（item 35 + 网盘跳广告修）：拦截开着时，非手势
+                    // 弹窗一律不放行；手势弹窗拿到目标 URL 后再判：广告清单命中
+                    // 不放行；下载直链直接进下载流程；同站、登录/支付类交给主
+                    // WebView 打开；其余跨域弹窗（点下载先跳的广告页正是这种，
+                    // 以前因手势合法被放行、把主页面带走）不放行。当前站加了
+                    // 白名单则不做跨域拦截。拦截关掉时不做检查。
+                    // 代价：普通跨域 target=_blank 链接也会被挡，要看的站加白名单。
                     val transport = resultMsg?.obj as? WebView.WebViewTransport
                         ?: return false
                     val mainView = view ?: return false
                     val adBlock = prefs.getBoolean(PREF_ADBLOCK, true)
                     if (adBlock && !isUserGesture) return false
+                    val mainHost = hostOf(mainView.url.orEmpty())
+                    val mainWhitelisted = isWhitelisted(mainView.url.orEmpty(), prefs)
                     val temp = WebView(mainView.context)
                     var tempDone = false
                     fun finishTemp() {
@@ -1952,12 +2347,37 @@ fun BrowserTab(
                             request: WebResourceRequest?
                         ): Boolean {
                             val url = request?.url?.toString() ?: return true
+                            // about:blank 是 window.open() 空开后等脚本赋
+                            // location 的中间态：别把主页面刷成空白，也别
+                            // 急着销毁临时 view，等它真正的目标。
+                            if (url.isBlank() || url == "about:blank") return true
                             if (adBlock && shouldBlockUrl(url)) {
                                 mainHandler.post { blockedCount++ }
                                 finishTemp()
                                 return true
                             }
-                            mainView.loadUrl(url)
+                            if (adBlock && !mainWhitelisted) {
+                                when {
+                                    url.startsWith("magnet:?") -> {
+                                        onSubmitLink(url, null)
+                                        Toast.makeText(context, "已添加下载", Toast.LENGTH_SHORT).show()
+                                    }
+                                    isDownloadLikeUrl(url) -> {
+                                        if (submitDownload(url)) {
+                                            Toast.makeText(context, "已添加下载", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                    sameSite(mainHost, hostOf(url)) || isLoginLikeUrl(url) ->
+                                        mainView.loadUrl(url)
+                                    else -> mainHandler.post { blockedCount++ }
+                                }
+                                finishTemp()
+                                return true
+                            }
+                            val scheme = request.url?.scheme?.lowercase()
+                            if (scheme == "http" || scheme == "https") {
+                                mainView.loadUrl(url)
+                            }
                             finishTemp()
                             return true
                         }
@@ -1978,16 +2398,20 @@ fun BrowserTab(
                     }
                     transport.webView = temp
                     resultMsg?.sendToTarget()
+                    // 空开后一直不赋 location 的临时 view，15 秒后回收，别留隐藏窗口。
+                    mainHandler.postDelayed({ finishTemp() }, 15_000)
                     return true
                 }
             }
             setDownloadListener(DownloadListener { url, _, contentDisposition, _, _ ->
-                submitDownload(url, fileNameFromContentDisposition(contentDisposition, url))
-                Toast.makeText(context, "已添加下载", Toast.LENGTH_SHORT).show()
+                if (submitDownload(url, fileNameFromContentDisposition(contentDisposition, url))) {
+                    Toast.makeText(context, "已添加下载", Toast.LENGTH_SHORT).show()
+                }
             })
             addJavascriptInterface(
                 MdmJsBridge { mediaUrl ->
-                    mainHandler.post { tab.addFound(mediaUrl, "嗅探") { shouldBlockUrl(it) } }
+                    val generation = tab.pageGeneration
+                    mainHandler.post { tab.addFound(mediaUrl, "嗅探", generation) { shouldBlockUrl(it) } }
                 },
                 "MdmBridge"
             )
@@ -2073,7 +2497,10 @@ fun BrowserTab(
     fun runScan() {
         val tab = activeTab
         val webView = tab.webView ?: return
+        val generation = tab.pageGeneration
         webView.evaluateJavascript(SCAN_JS) { result ->
+            // 扫描期间已经刷新/跳到别的页：这是旧页的结果，丢弃，别污染当前页列表。
+            if (generation != tab.pageGeneration) return@evaluateJavascript
             val inner = try {
                 JSONTokener(result).nextValue() as? String
             } catch (_: Exception) {
@@ -2089,7 +2516,7 @@ fun BrowserTab(
                         val kind = item.substring(0, sep)
                         val url = item.substring(sep + 1)
                         val before = tab.foundUrls.size
-                        tab.addFound(url, kind) { shouldBlockUrl(it) }
+                        tab.addFound(url, kind, generation) { shouldBlockUrl(it) }
                         if (tab.foundUrls.size > before) added++
                     }
                 }
@@ -2106,6 +2533,10 @@ fun BrowserTab(
 
     /** 地址栏星星：收藏/取消收藏当前页（item 36）。 */
     val currentUrl = activeTab.url
+    // 当前页是 YouTube 视频页（watch/youtu.be/shorts）时给一个下载按钮，
+    // 点击把规范化后的单视频网址交现有 yt-dlp 解析流程选格式（SnapTube 式）。
+    // tab.url 随整页加载和 SPA 跳转更新，按钮显隐跟着当前视频走。
+    val youtubeVideoUrl = if (youtubeEnabled) canonicalYouTubeVideoUrl(currentUrl) else null
     val isBookmarked = bookmarks.any { it.url == currentUrl }
     fun toggleBookmark() {
         if (currentUrl.isBlank()) {
@@ -2426,6 +2857,14 @@ fun BrowserTab(
                 update = { container -> if (visible) syncActiveWebView(container) },
                 onRelease = { container -> container.removeAllViews() }
             )
+            if (youtubeVideoUrl != null) {
+                ExtendedFloatingActionButton(
+                    onClick = { onSubmitLink(youtubeVideoUrl, null) },
+                    icon = { Icon(Icons.Rounded.Download, contentDescription = null) },
+                    text = { Text("下载视频") },
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp)
+                )
+            }
         }
     }
 
@@ -2503,8 +2942,8 @@ fun BrowserTab(
             },
             dismissButton = {
                 TextButton(onClick = {
-                    activeTab.foundUrls.clear()
-                    activeTab.foundSet.clear()
+                    // 只清当前标签页自己的发现列表；世代 +1 顺带丢弃排队中的旧结果。
+                    activeTab.resetFoundForNewPage()
                 }) { Text("清空") }
             }
         )

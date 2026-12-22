@@ -32,6 +32,8 @@ class YoutubeDownloadManager(
     private val processIds = ConcurrentHashMap<String, String>()
     private val pauseRequested = ConcurrentHashMap.newKeySet<String>()
     private val removedIds = ConcurrentHashMap.newKeySet<String>()
+    // 计划队列：状态 QUEUED 但被扣住，不参与 startQueuedTasks，等队列页放行。
+    private val plannedIds = ConcurrentHashMap.newKeySet<String>()
     @Volatile
     private var maxActiveDownloads = 2
 
@@ -63,7 +65,8 @@ class YoutubeDownloadManager(
         requestedName: String?,
         formatSelector: String? = null,
         subtitleLanguage: String? = null,
-        audioOnly: Boolean = false
+        audioOnly: Boolean = false,
+        planned: Boolean = false
     ): String {
         val id = UUID.randomUUID().toString()
         val cleanRequestedName = requestedName?.takeIf { it.isNotBlank() }?.let(::sanitizeBaseName)
@@ -94,6 +97,7 @@ class YoutubeDownloadManager(
             selectedFiles = null,
             errorMessage = null
         )
+        if (planned) plannedIds.add(id)
         synchronized(lock) { tasks[id] = task }
         publish()
         startQueuedTasks()
@@ -138,6 +142,7 @@ class YoutubeDownloadManager(
     }
 
     fun pause(id: String) {
+        plannedIds.remove(id)
         if (!contains(id)) return
         pauseRequested.add(id)
         processIds[id]?.let { processId ->
@@ -158,6 +163,7 @@ class YoutubeDownloadManager(
         val task = get(id) ?: return
         if (task.state == DownloadState.COMPLETED || task.state == DownloadState.DOWNLOADING) return
         pauseRequested.remove(id)
+        plannedIds.remove(id)
         update(id) { it.copy(state = DownloadState.QUEUED, errorMessage = null) }
         val previous = jobs[id]
         if (previous?.isActive == true) {
@@ -171,6 +177,7 @@ class YoutubeDownloadManager(
     }
 
     fun remove(id: String, deleteFiles: Boolean) {
+        plannedIds.remove(id)
         removedIds.add(id)
         pauseRequested.add(id)
         processIds.remove(id)?.let { processId ->
@@ -488,7 +495,8 @@ class YoutubeDownloadManager(
                     return@synchronized null
                 }
                 val queued = tasks.values.firstOrNull {
-                    it.state == DownloadState.QUEUED && jobs[it.id]?.isActive != true
+                    it.state == DownloadState.QUEUED && it.id !in plannedIds &&
+                        jobs[it.id]?.isActive != true
                 } ?: return@synchronized null
                 tasks[queued.id] = queued.copy(state = DownloadState.DOWNLOADING)
                 queued
@@ -496,6 +504,18 @@ class YoutubeDownloadManager(
             publish()
             start(next.id)
         }
+    }
+
+    /** 放行整个计划队列（yt-dlp 部分），之后按并发上限依次启动。 */
+    fun startPlannedQueue() {
+        plannedIds.clear()
+        startQueuedTasks()
+    }
+
+    /** 只放行计划队列里的一个任务。 */
+    fun startPlannedTask(id: String) {
+        plannedIds.remove(id)
+        startQueuedTasks()
     }
 
     private fun findFinalOutput(directory: File, id: String, prefix: String): File? =

@@ -91,7 +91,16 @@ pub trait ProgressListener: Send + Sync {
 type TaskMap = Arc<Mutex<HashMap<String, DownloadTask>>>;
 type ListenerSlot = Arc<Mutex<Option<Arc<dyn ProgressListener>>>>;
 
+/// 通知串行锁：快照和回调必须成对串行。否则批量删除时多个线程并发
+/// notify，后删的先回调（列表已空），先删的旧快照后回调，又把已删任务
+/// 写回界面和数据库；引擎里却没有它，手动再删报 NotFound，重启恢复后
+/// 才能删。锁内取快照保证每次回调看到的都是最新列表、顺序单调。
+/// 回调（Kotlin onTasksUpdated）只做发布/存库/通知，不回调用引擎的
+/// notify 路径，不会自锁。
+static NOTIFY_LOCK: Mutex<()> = Mutex::new(());
+
 fn notify_all(tasks: &TaskMap, listener: &ListenerSlot) {
+    let _guard = NOTIFY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let snapshot = tasks
         .lock()
         .map(|map| map.values().cloned().collect::<Vec<_>>())
@@ -162,6 +171,7 @@ async fn acquire_task_slot(
     id: &str,
     maximum: &AtomicUsize,
     active: &Arc<AtomicUsize>,
+    planned: &Mutex<HashSet<String>>,
 ) -> Option<TaskSlot> {
     loop {
         let queued = tasks
@@ -171,6 +181,16 @@ async fn acquire_task_slot(
             .unwrap_or(false);
         if !queued {
             return None;
+        }
+        // 计划队列：任务虽是 Queued，但被扣住不抢并发位，
+        // 等队列页点“开始队列”（start_planned_queue / start_planned_task）放行。
+        let held = planned
+            .lock()
+            .map(|set| set.contains(id))
+            .unwrap_or(false);
+        if held {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
         }
         let limit = maximum.load(Ordering::SeqCst);
         let current = active.load(Ordering::SeqCst);
@@ -493,6 +513,11 @@ pub struct DownloadEngine {
     hls_parallel_segments: Arc<Mutex<u32>>,
     max_concurrent_tasks: Arc<AtomicUsize>,
     active_tasks: Arc<AtomicUsize>,
+    /// 计划队列里被扣住的任务 id：状态是 Queued，但不抢并发位，
+    /// 等 start_planned_queue / start_planned_task 放行后才按并发上限依次启动。
+    /// 只存内存：进程重启后 Queued 一律恢复成 Paused（restore_task），
+    /// 计划标记随之失效，用户点“继续”即可，不会丢任务。
+    planned_tasks: Arc<Mutex<HashSet<String>>>,
 }
 
 #[uniffi::export]
@@ -535,6 +560,7 @@ impl DownloadEngine {
             hls_parallel_segments: Arc::new(Mutex::new(8)),
             max_concurrent_tasks: Arc::new(AtomicUsize::new(3)),
             active_tasks: Arc::new(AtomicUsize::new(0)),
+            planned_tasks: Arc::new(Mutex::new(HashSet::new())),
         }))
     }
 
@@ -631,12 +657,28 @@ impl DownloadEngine {
             .store(value.min(8) as usize, Ordering::SeqCst);
     }
 
+    /// 放行整个计划队列：被扣住的任务变回普通 Queued，
+    /// acquire_task_slot 的轮询会在 200ms 内接住，按并发上限依次启动。
+    pub fn start_planned_queue(&self) {
+        if let Ok(mut set) = self.planned_tasks.lock() {
+            set.clear();
+        }
+    }
+
+    /// 只放行计划队列里的一个任务，其余继续扣住。
+    pub fn start_planned_task(&self, id: String) {
+        if let Ok(mut set) = self.planned_tasks.lock() {
+            set.remove(&id);
+        }
+    }
+
     pub fn add_http_download(
         &self,
         url: String,
         filename: Option<String>,
         connections: u32,
         referer: Option<String>,
+        planned: bool,
     ) -> Result<String, MdmError> {
         let parsed = url::Url::parse(&url).map_err(|_| MdmError::InvalidInput {
             reason: "无效的 URL".into(),
@@ -693,6 +735,7 @@ impl DownloadEngine {
             error_message: None,
         };
 
+        self.mark_planned(&id, planned);
         self.insert_task(task);
         log::info!(
             "[HTTP] 添加任务: {} -> {:?} (连接数 {})",
@@ -711,6 +754,7 @@ impl DownloadEngine {
         url: String,
         filename: Option<String>,
         referer: Option<String>,
+        planned: bool,
     ) -> Result<String, MdmError> {
         let parsed = url::Url::parse(&url).map_err(|_| MdmError::InvalidInput {
             reason: "无效的 URL".into(),
@@ -767,6 +811,7 @@ impl DownloadEngine {
             error_message: None,
         };
 
+        self.mark_planned(&id, planned);
         self.insert_task(task);
         log::info!("[HLS] 添加任务: {} -> {:?}", resolved_name, save_path);
         self.run_hls(id.clone(), parsed, save_path, referer);
@@ -819,7 +864,7 @@ impl DownloadEngine {
     }
 
     pub fn add_magnet_download(&self, magnet_uri: String) -> Result<String, MdmError> {
-        self.add_magnet_download_with_files(magnet_uri, vec![])
+        self.add_magnet_download_with_files(magnet_uri, vec![], false)
     }
 
     /// 加磁力下载（带选中文件索引）：files 为空 = 全下。
@@ -828,6 +873,7 @@ impl DownloadEngine {
         &self,
         magnet_uri: String,
         files: Vec<u32>,
+        planned: bool,
     ) -> Result<String, MdmError> {
         let src = Source::magnet(&magnet_uri).ok_or_else(|| MdmError::InvalidInput {
             reason: "Magnet link must start with magnet:?".into(),
@@ -859,6 +905,7 @@ impl DownloadEngine {
             error_message: None,
         };
 
+        self.mark_planned(&id, planned);
         self.insert_task(task);
         log::info!("[BT] 添加磁力任务: {}", display_name);
         self.run_torrent(id.clone(), src, selected_files);
@@ -867,7 +914,7 @@ impl DownloadEngine {
     }
 
     pub fn add_torrent_file(&self, torrent_path: String) -> Result<String, MdmError> {
-        self.add_torrent_file_with_files(torrent_path, vec![])
+        self.add_torrent_file_with_files(torrent_path, vec![], false)
     }
 
     /// 加 .torrent 文件下载（带选中文件索引）：files 为空 = 全下。
@@ -876,6 +923,7 @@ impl DownloadEngine {
         &self,
         torrent_path: String,
         files: Vec<u32>,
+        planned: bool,
     ) -> Result<String, MdmError> {
         let path = PathBuf::from(&torrent_path);
         let bytes = std::fs::read(&path).map_err(|_| MdmError::Storage {
@@ -909,6 +957,7 @@ impl DownloadEngine {
             error_message: None,
         };
 
+        self.mark_planned(&id, planned);
         self.insert_task(task);
         self.run_torrent(id.clone(), Source::File(bytes), selected_files);
 
@@ -916,6 +965,8 @@ impl DownloadEngine {
     }
 
     pub fn pause_task(&self, id: String) -> Result<(), MdmError> {
+        // 暂停即退出计划队列：之后点“继续”直接按普通排队启动，不再被扣。
+        self.start_planned_task(id.clone());
         let task = self
             .tasks
             .lock()
@@ -970,6 +1021,7 @@ impl DownloadEngine {
             .unwrap_or(None)
             .ok_or_else(|| MdmError::NotFound { id: id.clone() })?;
 
+        self.start_planned_task(id.clone());
         match task.state {
             DownloadState::Paused | DownloadState::Failed => {}
             DownloadState::Queued | DownloadState::Downloading | DownloadState::Completed => {
@@ -1056,6 +1108,7 @@ impl DownloadEngine {
     /// 从列表移除任务。delete_files=true 时同时删掉磁盘上的文件
     /// （HTTP 的断点续传状态、HLS 的进度文件也一起删）；false 只从列表移除，文件留着。
     pub fn remove_task(&self, id: String, delete_files: bool) -> Result<(), MdmError> {
+        self.start_planned_task(id.clone());
         // 先只看任务不删：会话清理失败时返回错误，任务留在列表里可重试。
         // 以前是先删列表再 fire-and-forget 清会话，失败了界面上也显示“已删”，
         // 但 torrent 还在会话里跑，下次启动又恢复回来。
@@ -1307,6 +1360,17 @@ impl DownloadEngine {
 }
 
 impl DownloadEngine {
+    /// 新建任务时登记计划标记（必须在 run_* 之前，免得任务先抢到并发位）。
+    /// 放非 export impl：export impl 里的方法会被 UniFFI 全部导出到 Kotlin，
+    /// 这个内部辅助（&str 参数）不该出现在绑定里。
+    fn mark_planned(&self, id: &str, planned: bool) {
+        if planned {
+            if let Ok(mut set) = self.planned_tasks.lock() {
+                set.insert(id.to_string());
+            }
+        }
+    }
+
     /// 取一份种子元数据并转成文件列表（给选择对话框用）。
     /// 磁力要走 DHT（120 秒超时），种子文件直接从文件字节解析，不用等 peer。
     async fn metadata_file_list(
@@ -1455,6 +1519,7 @@ impl DownloadEngine {
         let handles = Arc::clone(&self.http_handles);
         let max_concurrent_tasks = Arc::clone(&self.max_concurrent_tasks);
         let active_tasks = Arc::clone(&self.active_tasks);
+        let planned_tasks = Arc::clone(&self.planned_tasks);
         let run_tokens = Arc::clone(&self.run_tokens);
         let my_token = self.next_run_token.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut tokens) = run_tokens.lock() {
@@ -1467,6 +1532,7 @@ impl DownloadEngine {
                 &task_id,
                 &max_concurrent_tasks,
                 &active_tasks,
+                &planned_tasks,
             )
             .await
             else {
@@ -1598,6 +1664,7 @@ impl DownloadEngine {
         let hls_parallel_segments = Arc::clone(&self.hls_parallel_segments);
         let max_concurrent_tasks = Arc::clone(&self.max_concurrent_tasks);
         let active_tasks = Arc::clone(&self.active_tasks);
+        let planned_tasks = Arc::clone(&self.planned_tasks);
         let run_tokens = Arc::clone(&self.run_tokens);
         let my_token = self.next_run_token.fetch_add(1, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1616,6 +1683,7 @@ impl DownloadEngine {
                 &task_id,
                 &max_concurrent_tasks,
                 &active_tasks,
+                &planned_tasks,
             )
             .await
             else {
@@ -1779,6 +1847,7 @@ impl DownloadEngine {
         let ul_limit = Arc::clone(&self.upload_limit_bps);
         let max_concurrent_tasks = Arc::clone(&self.max_concurrent_tasks);
         let active_tasks = Arc::clone(&self.active_tasks);
+        let planned_tasks = Arc::clone(&self.planned_tasks);
         // 选中文件索引转成 librqbit 要的 usize（None = 全下）。
         let files_usize: Option<Vec<usize>> =
             files.map(|v| v.into_iter().map(|i| i as usize).collect());
@@ -1796,6 +1865,7 @@ impl DownloadEngine {
                 &task_id,
                 &max_concurrent_tasks,
                 &active_tasks,
+                &planned_tasks,
             )
             .await
             else {
@@ -1877,6 +1947,7 @@ impl DownloadEngine {
                         &task_id,
                         &max_concurrent_tasks,
                         &active_tasks,
+                        &planned_tasks,
                     )
                     .await
                     else {

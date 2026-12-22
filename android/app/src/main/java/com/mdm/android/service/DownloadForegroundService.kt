@@ -101,7 +101,8 @@ class DownloadForegroundService : Service(), ProgressListener {
                 if (!url.isNullOrBlank()) {
                     val filename = intent.getStringExtra(EXTRA_FILENAME)
                     val referer = intent.getStringExtra(EXTRA_REFERER)
-                    runCatching { engine?.addHttpDownload(url, filename, 0u, referer) }
+                    val planned = intent.getBooleanExtra(EXTRA_PLANNED, false)
+                    runCatching { engine?.addHttpDownload(url, filename, 0u, referer, planned) }
                         .getOrNull()?.let(::noteTaskCreated)
                 }
             }
@@ -110,9 +111,10 @@ class DownloadForegroundService : Service(), ProgressListener {
                 if (!magnet.isNullOrBlank()) {
                     // 带选中文件索引时走多文件选择那路；没带就是全下。
                     val files = intent.getIntegerArrayListExtra(EXTRA_MAGNET_FILES)
+                    val planned = intent.getBooleanExtra(EXTRA_PLANNED, false)
                     runCatching {
-                        if (!files.isNullOrEmpty()) engine?.addMagnetDownloadWithFiles(magnet, files.map { it.toUInt() })
-                        else engine?.addMagnetDownload(magnet)
+                        if (!files.isNullOrEmpty()) engine?.addMagnetDownloadWithFiles(magnet, files.map { it.toUInt() }, planned)
+                        else engine?.addMagnetDownloadWithFiles(magnet, emptyList(), planned)
                     }.getOrNull()?.let(::noteTaskCreated)
                 }
             }
@@ -121,9 +123,10 @@ class DownloadForegroundService : Service(), ProgressListener {
                 if (!path.isNullOrBlank()) {
                     // 带选中文件索引时走多文件选择那路；没带就是全下。
                     val files = intent.getIntegerArrayListExtra(EXTRA_TORRENT_FILES)
+                    val planned = intent.getBooleanExtra(EXTRA_PLANNED, false)
                     runCatching {
-                        if (!files.isNullOrEmpty()) engine?.addTorrentFileWithFiles(path, files.map { it.toUInt() })
-                        else engine?.addTorrentFile(path)
+                        if (!files.isNullOrEmpty()) engine?.addTorrentFileWithFiles(path, files.map { it.toUInt() }, planned)
+                        else engine?.addTorrentFileWithFiles(path, emptyList(), planned)
                     }.getOrNull()?.let(::noteTaskCreated)
                 }
             }
@@ -132,14 +135,19 @@ class DownloadForegroundService : Service(), ProgressListener {
                 if (!url.isNullOrBlank()) {
                     val filename = intent.getStringExtra(EXTRA_FILENAME)
                     val referer = intent.getStringExtra(EXTRA_REFERER)
-                    runCatching { engine?.addHlsDownload(url, filename, referer) }
+                    val planned = intent.getBooleanExtra(EXTRA_PLANNED, false)
+                    runCatching { engine?.addHlsDownload(url, filename, referer, planned) }
                         .getOrNull()?.let(::noteTaskCreated)
                 }
             }
             ACTION_ADD_YOUTUBE -> {
                 val url = intent.getStringExtra(EXTRA_URL)
                 if (YoutubeRuntime.youtubeEnabled && !url.isNullOrBlank()) {
-                    youtubeManager?.add(url, intent.getStringExtra(EXTRA_FILENAME))?.let(::noteTaskCreated)
+                    youtubeManager?.add(
+                        url,
+                        intent.getStringExtra(EXTRA_FILENAME),
+                        planned = intent.getBooleanExtra(EXTRA_PLANNED, false)
+                    )?.let(::noteTaskCreated)
                 }
             }
             ACTION_ADD_YOUTUBE_BATCH -> {
@@ -149,13 +157,15 @@ class DownloadForegroundService : Service(), ProgressListener {
                 val subtitles = intent.getStringArrayListExtra(EXTRA_YOUTUBE_SUBTITLES).orEmpty()
                 val audioOnly = intent.getStringArrayListExtra(EXTRA_YOUTUBE_AUDIO_ONLY).orEmpty()
                 if (YoutubeRuntime.youtubeEnabled) {
+                    val planned = intent.getBooleanExtra(EXTRA_PLANNED, false)
                     urls.forEachIndexed { index, url ->
                         youtubeManager?.add(
                             url,
                             names.getOrNull(index),
                             formats.getOrNull(index),
                             subtitles.getOrNull(index)?.takeIf { it.isNotBlank() },
-                            audioOnly.getOrNull(index) == "true"
+                            audioOnly.getOrNull(index) == "true",
+                            planned
                         )?.let(::noteTaskCreated)
                     }
                 }
@@ -198,6 +208,17 @@ class DownloadForegroundService : Service(), ProgressListener {
             ACTION_UPDATE_YTDLP -> if (YoutubeRuntime.youtubeEnabled) checkYoutubeDLUpdates()
                 else publishYtDlpStatus("此版本不支持该更新操作", 0, false)
             ACTION_UPDATE_CONCURRENCY -> syncTaskConcurrencyLimits()
+            // 计划队列放行：原生引擎和 yt-dlp 两边一起放，放行后按并发上限依次启动。
+            ACTION_START_PLANNED_QUEUE -> {
+                engine?.startPlannedQueue()
+                youtubeManager?.startPlannedQueue()
+                syncTaskConcurrencyLimits()
+            }
+            ACTION_START_PLANNED_TASK -> intent.getStringExtra(EXTRA_TASK_ID)?.let { id ->
+                engine?.startPlannedTask(id)
+                youtubeManager?.startPlannedTask(id)
+                syncTaskConcurrencyLimits()
+            }
             ACTION_EXIT -> {
                 youtubeManager?.shutdown()
                 runCatching { taskStore.saveNow(EngineRegistry.tasks.value) }
@@ -281,7 +302,7 @@ class DownloadForegroundService : Service(), ProgressListener {
         if (idleStopJob?.isActive == true) return
         idleStopJob = serviceScope.launch {
             delay(15_000L)
-            val stillEmpty = EngineRegistry.tasks.value.none {
+            val stillEmpty = !updatingYoutubeDL.get() && EngineRegistry.tasks.value.none {
                 it.state == DownloadState.DOWNLOADING || it.state == DownloadState.QUEUED
             }
             if (stillEmpty) {
@@ -301,6 +322,10 @@ class DownloadForegroundService : Service(), ProgressListener {
             updatingYoutubeDL.set(false)
             return
         }
+        // 更新检查要联网且可能超过 15 秒空闲自停窗口，先取消自停，查完再恢复调度，
+        // 否则服务被停、serviceScope 被取消，结果广播永远发不出来，界面只剩“正在检查”。
+        idleStopJob?.cancel()
+        idleStopJob = null
         publishYtDlpStatus("正在使用 Stable 检查 yt-dlp 更新…", 0, true)
         serviceScope.launch {
             try {
@@ -320,6 +345,7 @@ class DownloadForegroundService : Service(), ProgressListener {
                 publishYtDlpStatus("yt-dlp 更新检查失败：${error.message?.take(160) ?: "未知错误"}", 0, false)
             } finally {
                 updatingYoutubeDL.set(false)
+                refreshNotification()
             }
         }
     }
@@ -424,6 +450,9 @@ class DownloadForegroundService : Service(), ProgressListener {
         const val EXTRA_YOUTUBE_SUBTITLES = "extra_youtube_subtitles"
         const val EXTRA_YOUTUBE_AUDIO_ONLY = "extra_youtube_audio_only"
         const val EXTRA_YTDLP_STATUS = "extra_ytdlp_status"
+        const val EXTRA_PLANNED = "extra_planned"
+        const val ACTION_START_PLANNED_QUEUE = "com.mdm.android.START_PLANNED_QUEUE"
+        const val ACTION_START_PLANNED_TASK = "com.mdm.android.START_PLANNED_TASK"
         const val EXTRA_MAGNET_FILES = "extra_magnet_files"
         const val EXTRA_TORRENT_FILES = "extra_torrent_files"
 
