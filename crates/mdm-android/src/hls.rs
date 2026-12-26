@@ -461,6 +461,49 @@ pub async fn download_hls(
         }
     }
 
+    // 去广告之三（discontinuity 短块）：有些站把广告固定写死在列表里，
+    // 两次拉取完全一致，对比法失效；但广告段被两个 #EXT-X-DISCONTINUITY
+    // 夹着且总时长很短（实测 kkys03/svip：10 分、30 分处各 2 个分片约
+    // 30 秒），正片的 discontinuity 是单个的编码切换点。规则：两个标记
+    // 之间总时长 <60 秒的块判定为广告，跳过不下。首尾块不判（片头广告
+    // 和片尾内容分不清，宁可留着）。与两次对比法、PTS 法并行，任一命中
+    // 就跳过；orig_seqs 同步删，AES 按原序号算 IV 不受影响。
+    if remove_ads {
+        let n = media.segments.len();
+        let mut drop = vec![false; n];
+        let mut block_start: Option<usize> = None;
+        for i in 0..n {
+            if media.segments[i].discontinuity {
+                if let Some(start) = block_start {
+                    let block_secs: f32 =
+                        media.segments[start..i].iter().map(|s| s.duration).sum();
+                    if start > 0 && block_secs < 60.0 {
+                        for d in drop.iter_mut().take(i).skip(start) {
+                            *d = true;
+                        }
+                    }
+                }
+                block_start = Some(i);
+            }
+        }
+        let removed = drop.iter().filter(|&&d| d).count();
+        if removed > 0 && removed * 10 <= n {
+            let mut idx = 0usize;
+            media.segments.retain(|_| {
+                let keep = !drop[idx];
+                if !keep {
+                    orig_seqs[idx] = u64::MAX;
+                }
+                idx += 1;
+                keep
+            });
+            orig_seqs.retain(|&seq| seq != u64::MAX);
+            log::info!("[HLS] 去广告（discontinuity 短块）：跳过 {removed} 个广告分片（共 {n} 个）");
+        } else if removed > 0 {
+            log::info!("[HLS] 去广告（discontinuity 短块）：命中太多（{removed}/{n}），不过滤");
+        }
+    }
+
     // 预估总大小：码率 × 总时长 / 8；没有码率信息时总大小未知（传 0）。
     let total_duration: f32 = media.segments.iter().map(|s| s.duration).sum();
     let total_bytes: u64 = bandwidth

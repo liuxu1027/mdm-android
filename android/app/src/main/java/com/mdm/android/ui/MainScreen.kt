@@ -697,6 +697,33 @@ private fun MainScreenContent(viewModel: MainViewModel) {
         )
     }
 
+    // 已有磁力/种子任务改选文件（任务开始后也能改）。
+    when (val state = viewModel.torrentFilesState) {
+        null -> Unit
+        MainViewModel.TorrentFilesUiState.Loading -> AlertDialog(
+            onDismissRequest = { viewModel.dismissTorrentFiles() },
+            title = { Text("正在获取文件列表") },
+            text = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text("正在读取种子文件列表，请稍候…")
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.dismissTorrentFiles() }) { Text("取消") }
+            }
+        )
+        is MainViewModel.TorrentFilesUiState.Ready -> MagnetFilePickerDialog(
+            title = state.metadata.name,
+            files = state.metadata.files,
+            onDismiss = { viewModel.dismissTorrentFiles() },
+            onConfirm = { viewModel.confirmTorrentFiles(state.taskId, it) },
+            initialSelected = state.initialSelected,
+            confirmLabel = "保存选择"
+        )
+    }
+
     if (showSettings) {
         SettingsDialog(
             youtubeEnabled = YoutubeRuntime.youtubeEnabled,
@@ -827,6 +854,18 @@ private fun MainScreenContent(viewModel: MainViewModel) {
                         onClick = { selectedTaskId = null; viewModel.redownload(selectedTask) },
                         modifier = Modifier.fillMaxWidth()
                     ) { Text("重新下载", modifier = Modifier.fillMaxWidth()) }
+                    if (selectedTask.kind == DownloadKind.TORRENT_MAGNET ||
+                        selectedTask.kind == DownloadKind.TORRENT_FILE
+                    ) {
+                        TextButton(
+                            onClick = {
+                                val task = selectedTask
+                                selectedTaskId = null
+                                viewModel.openTorrentFiles(task)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("选择文件", modifier = Modifier.fillMaxWidth()) }
+                    }
                     TextButton(
                         enabled = (selectedTask.kind == DownloadKind.HTTP || selectedTask.kind == DownloadKind.HLS) &&
                             (selectedTask.state == DownloadState.PAUSED || selectedTask.state == DownloadState.FAILED),
@@ -2798,9 +2837,13 @@ private fun MagnetFilePickerDialog(
     title: String,
     files: List<MagnetFileInfo>,
     onDismiss: () -> Unit,
-    onConfirm: (List<UInt>) -> Unit
+    onConfirm: (List<UInt>) -> Unit,
+    initialSelected: Set<UInt>? = null,
+    confirmLabel: String = "开始下载"
 ) {
-    var selected by remember(files) { mutableStateOf(files.map { it.index }.toSet()) }
+    var selected by remember(files) {
+        mutableStateOf(initialSelected ?: files.map { it.index }.toSet())
+    }
     val allSelected = selected.size == files.size
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -2874,7 +2917,7 @@ private fun MagnetFilePickerDialog(
             TextButton(
                 enabled = selected.isNotEmpty(),
                 onClick = { onConfirm(files.filter { it.index in selected }.map { it.index }) }
-            ) { Text("开始下载") }
+            ) { Text(confirmLabel) }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消") }

@@ -1003,6 +1003,129 @@ impl DownloadEngine {
         Ok(id)
     }
 
+    /// 取已有磁力/种子任务的文件列表（任务详情里改选文件用）：
+    /// 会话里已有这个 torrent 就直接读它的文件表；还没有（暂停中重启后、
+    /// 还在取元数据）就按原链接取元数据。同步阻塞，只在 IO 线程调。
+    pub fn fetch_task_files(&self, id: String) -> Result<MagnetMetadata, MdmError> {
+        let task = self
+            .tasks
+            .lock()
+            .map(|map| map.get(&id).cloned())
+            .unwrap_or(None)
+            .ok_or_else(|| MdmError::NotFound { id: id.clone() })?;
+        let src = match task.kind {
+            DownloadKind::TorrentMagnet => Source::magnet(&task.source_url).ok_or_else(|| {
+                MdmError::InvalidInput {
+                    reason: "磁力链接无效".into(),
+                }
+            })?,
+            DownloadKind::TorrentFile => {
+                let bytes = std::fs::read(&task.source_url).map_err(|_| MdmError::Storage {
+                    reason: format!("Torrent file not found: {}", task.source_url),
+                })?;
+                Source::File(bytes)
+            }
+            _ => {
+                return Err(MdmError::InvalidInput {
+                    reason: "只有磁力/种子任务能选文件".into(),
+                })
+            }
+        };
+        let hash = self
+            .torrent_hashes
+            .lock()
+            .map(|map| map.get(&id).cloned())
+            .unwrap_or(None)
+            .or_else(|| magnet_info_hash(&task.source_url))
+            .or_else(|| torrent_file_info_hash(&task.source_url));
+        let slot = Arc::clone(&self.torrents);
+        let download_dir = self.download_dir.clone();
+        let tasks = Arc::clone(&self.tasks);
+        let hashes = Arc::clone(&self.torrent_hashes);
+        let title = task.title.clone();
+        self.runtime.block_on(async move {
+            let session = get_torrent_session(&slot, &download_dir, &tasks, &hashes)
+                .await
+                .map_err(|e| MdmError::Engine { reason: e })?;
+            if let Some(hash) = &hash {
+                if let Some((files, _chosen, _piece)) = session.files(hash) {
+                    return Ok(MagnetMetadata {
+                        name: title,
+                        files: files
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, f)| !f.padding)
+                            .map(|(i, f)| MagnetFileInfo {
+                                index: i as u32,
+                                name: f.path.to_string_lossy().to_string(),
+                                size: f.size,
+                            })
+                            .collect(),
+                    });
+                }
+            }
+            Self::metadata_file_list(&session, &src).await
+        })
+    }
+
+    /// 改已有磁力/种子任务的选中文件：任务开始后也能改，不用重建任务。
+    /// 选中列表先存进任务（notify 落盘，重启/续传都带上）；正在跑的任务
+    /// 由轮询循环在 1 秒内调 session.choose 应用到会话，未勾的停下、
+    /// 新勾的接着下。已完成/失败的任务改选后重新加入会话继续下新勾的文件。
+    pub fn update_torrent_files(&self, id: String, files: Vec<u32>) -> Result<(), MdmError> {
+        if files.is_empty() {
+            return Err(MdmError::InvalidInput {
+                reason: "至少选一个文件".into(),
+            });
+        }
+        let task = self
+            .tasks
+            .lock()
+            .map(|map| map.get(&id).cloned())
+            .unwrap_or(None)
+            .ok_or_else(|| MdmError::NotFound { id: id.clone() })?;
+        if !matches!(
+            task.kind,
+            DownloadKind::TorrentMagnet | DownloadKind::TorrentFile
+        ) {
+            return Err(MdmError::InvalidInput {
+                reason: "只有磁力/种子任务能选文件".into(),
+            });
+        }
+        let mut sorted = files;
+        sorted.sort_unstable();
+        sorted.dedup();
+        update_task(&self.tasks, &self.listener, &id, |t| {
+            t.selected_files = Some(sorted.clone());
+        });
+        // 轮询循环还活着：它会读到新选中列表并 choose 应用，不用在这里等。
+        let loop_alive = self
+            .torrent_loops
+            .lock()
+            .map(|set| set.contains(&id))
+            .unwrap_or(false);
+        if loop_alive {
+            return Ok(());
+        }
+        // 循环不在（已完成被摘出会话 / 失败 / 重启后暂停）：按原链接重新
+        // 加入会话带上新选中列表。暂停中的不自动开下，只存选中列表，
+        // 用户点继续时 resume_task 会带上。
+        if matches!(task.state, DownloadState::Completed | DownloadState::Failed) {
+            let src_opt = match task.kind {
+                DownloadKind::TorrentMagnet => Source::magnet(&task.source_url),
+                DownloadKind::TorrentFile => {
+                    std::fs::read(&task.source_url).ok().map(Source::File)
+                }
+                _ => None,
+            };
+            if let Some(src) = src_opt {
+                self.update_state(&id, DownloadState::Queued)?;
+                self.run_torrent(id, src, Some(sorted));
+            }
+        }
+        Ok(())
+    }
+
     pub fn pause_task(&self, id: String) -> Result<(), MdmError> {
         // 暂停即退出计划队列：之后点“继续”直接按普通排队启动，不再被扣。
         self.start_planned_task(id.clone());
@@ -1894,6 +2017,8 @@ impl DownloadEngine {
         let active_tasks = Arc::clone(&self.active_tasks);
         let planned_tasks = Arc::clone(&self.planned_tasks);
         // 选中文件索引转成 librqbit 要的 usize（None = 全下）。
+        // 轮询循环里对比任务的选中列表：用户中途改选时调 session.choose 应用。
+        let mut applied_files: Option<Vec<u32>> = files.clone();
         let files_usize: Option<Vec<usize>> =
             files.map(|v| v.into_iter().map(|i| i as usize).collect());
 
@@ -2143,6 +2268,34 @@ impl DownloadEngine {
                         }
                     }
                     Err(_) => break,
+                }
+                // 中途改选文件：选中列表变了就应用到会话（未勾的停下、新勾的
+                // 接着下），不用停任务重建。choose 失败下轮再试，不清标记。
+                let current_files = tasks
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(&task_id).map(|t| t.selected_files.clone()));
+                if let Some(current) = current_files {
+                    if current != applied_files {
+                        if let Some(selected) = &current {
+                            let set: HashSet<usize> =
+                                selected.iter().map(|i| *i as usize).collect();
+                            match session.choose(&hash, &set).await {
+                                Ok(()) => {
+                                    log::info!(
+                                        "[BT] 改选文件已应用：{} 个文件",
+                                        selected.len()
+                                    );
+                                    applied_files = current;
+                                }
+                                Err(e) => {
+                                    log::warn!("[BT] 改选文件应用失败，下轮重试: {e}");
+                                }
+                            }
+                        } else {
+                            applied_files = current;
+                        }
+                    }
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }

@@ -103,6 +103,61 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private set
     private var magnetPickerJob: kotlinx.coroutines.Job? = null
 
+    /** 已有磁力/种子任务改选文件：任务开始后也能点开改，确认后立刻生效。 */
+    sealed class TorrentFilesUiState {
+        object Loading : TorrentFilesUiState()
+        data class Ready(
+            val taskId: String,
+            val metadata: MagnetMetadata,
+            val initialSelected: Set<UInt>
+        ) : TorrentFilesUiState()
+    }
+
+    var torrentFilesState by mutableStateOf<TorrentFilesUiState?>(null)
+        private set
+    private var torrentFilesJob: kotlinx.coroutines.Job? = null
+
+    fun openTorrentFiles(task: DownloadTask) {
+        torrentFilesJob?.cancel()
+        torrentFilesState = TorrentFilesUiState.Loading
+        torrentFilesJob = viewModelScope.launch {
+            try {
+                val engine = awaitEngine()
+                val metadata = withContext(Dispatchers.IO) { engine.fetchTaskFiles(task.id) }
+                // 没选过（selectedFiles 为空）就是全下，初始全选。
+                val initial = task.selectedFiles?.toSet()
+                    ?: metadata.files.map { it.index }.toSet()
+                torrentFilesState = TorrentFilesUiState.Ready(task.id, metadata, initial)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                torrentFilesState = null
+                batchMessage = "读取文件列表失败：${error.message?.take(80)?.ifBlank { null } ?: "请重试"}"
+            }
+        }
+    }
+
+    fun dismissTorrentFiles() {
+        torrentFilesJob?.cancel()
+        torrentFilesJob = null
+        torrentFilesState = null
+    }
+
+    fun confirmTorrentFiles(taskId: String, files: List<UInt>) {
+        torrentFilesState = null
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                val engine = awaitEngine()
+                engine.updateTorrentFiles(taskId, files)
+            }
+            result.onFailure { error ->
+                withContext(Dispatchers.Main) {
+                    batchMessage = "改选文件失败：${error.message?.take(80)?.ifBlank { null } ?: "请重试"}"
+                }
+            }
+        }
+    }
+
     /**
      * 磁力直接加入列表：不再先取文件列表（DHT 找元数据经常要等很久，
      * 界面上一直转“正在获取文件列表”），直接全下。
